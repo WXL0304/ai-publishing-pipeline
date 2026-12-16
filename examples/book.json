@@ -1,0 +1,74 @@
+{
+  "title": "Count the shapes (demo)",
+  "seed": "demo-1",
+  "puzzles": [
+    {
+      "count": {
+        "square": 3,
+        "diamond": 1,
+        "circle": 4
+      }
+    },
+    {
+      "count": {
+        "star": 7,
+        "heart": 2,
+        "diamond": 1
+      }
+    },
+    {
+      "count": {
+        "star": 5,
+        "circle": 7,
+        "heart": 7,
+        "square": 1
+      }
+    },
+    {
+      "count": {
+        "heart": 7,
+        "star": 2,
+        "triangle": 5,
+        "diamond": 1
+      }
+    },
+    {
+      "count": {
+        "triangle": 4,
+        "circle": 6,
+        "diamond": 2,
+        "star": 4,
+        "heart": 6
+      }
+    },
+    {
+      "count": {
+        "circle": 5,
+        "diamond": 2,
+        "square": 3,
+        "star": 2,
+        "triangle": 6
+      }
+    },
+    {
+      "count": {
+        "square": 2,
+        "star": 6,
+        "triangle": 6,
+        "circle": 7,
+        "heart": 3,
+        "diamond": 1
+      }
+    },
+    {
+      "count": {
+        "heart": 3,
+        "triangle": 5,
+        "star": 4,
+        "diamond": 7,
+        "circle": 5,
+        "square": 4
+      }
+    }
+  ]
+}

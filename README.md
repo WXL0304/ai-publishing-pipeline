@@ -1,0 +1,49 @@
+# AI publishing pipeline
+
+![Project cover illustration](docs/cover.svg)
+
+Builds a print-ready puzzle book from one data file, then checks the PDF against Amazon KDP's print rules.
+
+This is a small, independent demo of a private production workflow, built with Claude. The private workflow has produced three complete 64-page book packages. None of its art, text or code is in this repository.
+
+## Problem
+
+A puzzle book has dozens of pages where the picture, the checklist and the answer page must agree. When each is made by hand, a late change to one breaks the others, and print errors appear only after upload.
+
+## Quick start
+
+Python 3.10 or later, no packages to install.
+
+```
+python build_book.py examples/book.json out/book.pdf
+python check_interior.py out/book.pdf
+python -m unittest discover tests
+```
+
+## How it works
+
+1. `examples/book.json` says how many of each shape a puzzle has.
+2. `build_book.py` places the shapes once. The puzzle, its checklist and its answer page are drawn from that one list.
+3. Puzzles go on right-hand pages with a blank back, so pens do not show through. Answers follow at the end.
+4. `check_interior.py` reads the finished PDF and checks page count, trim size, fonts, image resolution and blank pages. It comes from the [kdp-quality-control skill](https://github.com/WXL0304/ai-skills-hub/tree/main/skills/kdp-quality-control).
+
+## Test results
+
+Measured on 15 December 2026.
+
+| Check | Result |
+|---|---|
+| Sample book | 26 pages, 8 puzzles, 146 shapes, no print-rule failures |
+| Puzzle counts match the data | 8 of 8 |
+| Same input gives the same file | Yes, byte for byte |
+| Checker on three private 64-page books | No failures; it warned about 50 images under 300 DPI |
+
+## Limits
+
+- The demo draws simple shapes. The private workflow uses AI-generated art and a person approves each page.
+- It makes the interior only, not a cover, and it does not upload anything.
+- Passing these checks does not guarantee that KDP accepts a book. KDP also asks publishers to declare AI-generated content.
+
+## License
+
+[MIT](LICENSE)
