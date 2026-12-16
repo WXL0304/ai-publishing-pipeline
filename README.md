@@ -1,6 +1,8 @@
 # AI publishing pipeline
 
-![Project cover illustration](docs/cover.svg)
+![Activity book production, with a puzzle page and its answer page](docs/cover.png)
+
+**[Case study](https://wxl0304.github.io/ai-skills-hub/projects/activity-book-production/)** · **[39-second demo](https://wxl0304.github.io/ai-skills-hub/projects/#tour)**
 
 Builds a print-ready puzzle book from one data file, then checks the PDF against Amazon KDP's print rules.
 
