@@ -6,7 +6,7 @@
 
 Builds a print-ready puzzle book from one data file, then checks the PDF against Amazon KDP's print rules.
 
-This is a small, independent demo of a private production workflow, built with Claude. The private workflow has produced three complete 64-page book packages. None of its art, text or code is in this repository.
+This is a small, independent demo of a private production workflow, built with Claude. It makes a book interior from simple shapes. The AI-drawn art and covers of the private workflow are not in this repository.
 
 ## Problem
 
@@ -17,9 +17,19 @@ A puzzle book has dozens of pages where the picture, the checklist and the answe
 Python 3.10 or later, no packages to install.
 
 ```
+git clone https://github.com/WXL0304/ai-publishing-pipeline.git
+cd ai-publishing-pipeline
 python build_book.py examples/book.json out/book.pdf
 python check_interior.py out/book.pdf
 python -m unittest discover tests
+```
+
+The first two commands print:
+
+```
+out/book.pdf: 8 puzzles, 146 shapes
+26 pages, 9 blank. No failures.
+  NOTE  spine: 26 pages: leave the spine empty (spine text needs 80 or more)
 ```
 
 ## How it works
@@ -38,7 +48,7 @@ Measured on 15 December 2026.
 | Sample book | 26 pages, 8 puzzles, 146 shapes, no print-rule failures |
 | Puzzle counts match the data | 8 of 8 |
 | Same input gives the same file | Yes, byte for byte |
-| Checker on three private 64-page books | No failures; it warned about 50 images under 300 DPI |
+| Checker on finished 64-page interiors from the private workflow | No failures; it warned about images under 300 DPI |
 
 ## Limits
 
