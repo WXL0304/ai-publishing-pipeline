@@ -78,8 +78,12 @@ class Book(unittest.TestCase):
                 ("4 w 2 M 30 300 m 200 320 l 200 280 l s", far),         # the miter limit cuts the tip
                 ("20 w 100 300 m 45 310 l 100 320 l S", near),
                 ("20 w 2 J 38 300 m 138 400 l S", near),                 # a square end on a slanted line
-                ("20 w 38 300 m 138 400 l S", far)):
-            self.assertEqual(margins([ops] + [""] * 23), expected, ops)
+                ("20 w 38 300 m 138 400 l S", far),
+                ("20 w 28 300 m 500 300 l S", far),                      # an ordinary line ends where it is told to
+                ("20 w 1 J 28 300 m 500 300 l S", near),                 # a round end reaches further
+                ("4 w 1 j /G gs 30 300 m 200 320 l 200 280 l s", near),  # settings that arrive through a dictionary
+                ("20 w 1 Tr BT /F 20 Tf 35 300 Td (A) Tj ET", near)):    # outlined letters
+            self.assertEqual(margins([ops] + [""] * 23, FONT + "/ExtGState<</G<</LJ 0/ML 40>>>>"), expected, ops)
 
     def test_a_form_starts_with_the_state_of_the_page(self):
         for page, form, expected in (("40 w /X Do", "40 300 m 40 400 l S", [1]), ("1 g /X Do", "0 0 612 792 re f", []), ("/X Do", "0 0 612 792 re f", [1])):
@@ -102,6 +106,17 @@ class Book(unittest.TestCase):
         self.assertEqual(margins(["1" + "0" * 400 + " 0 0 1.5 0 0 cm 300 300 9 9 re S"] + [""] * 23), [("note", [1])])
         wide = "/Font<</F<</Type/Font/Subtype/Type0/Encoding/Identity-H/DescendantFonts[<</W[0 4000000000 500]>>]>>>>"
         self.assertEqual(margins(["BT /F 20 Tf 300 300 Td <0041> Tj ET"] + [""] * 23, wide), [])
+        for turn, expected in (("null", []), ("0", []), ("90", [("note", [1])]), ("/X", [("note", [1])])):
+            data = b.make_pdf(["300 300 9 9 re f"] + [""] * 23).replace(b"/Contents 4 0 R", f"/Rotate {turn}/Contents 4 0 R".encode())
+            self.assertEqual([(f["level"], f["pages"]) for f in k.check(data)["findings"] if f["rule"] == "margins"], expected, turn)
+
+    def test_spaces_are_found_in_the_character_map(self):
+        for cmap, spaces in (("beginbfchar <0003> <0020> <0041> <0041> endbfchar", {3}), ("beginbfrange <0001> <0009> <001E> endbfrange", {3}),
+                             ("beginbfrange <0003> <0004> [<0020> <0041>] <0020> <0020> <003D> endbfrange", {3})):
+            data = b.make_pdf([""] * 24).replace(b"xref", f"99 0 obj\n<</Length {len(cmap)}>>\nstream\n{cmap}\nendstream\nendobj\nxref".encode(), 1)
+            pdf = k.Pdf(data)
+            pdf.objs[98] = {"Subtype": "Type0", "Encoding": "Identity-H", "DescendantFonts": [{}], "ToUnicode": k.Ref(99)}
+            self.assertEqual(pdf.font(k.Ref(98)).spaces, spaces)
 
     def test_what_cannot_be_measured_is_said(self):
         found = margins(["0 300 50 50 re f BI /W 1 /H 1 /BPC 8 /CS /G ID x EI"] + [""] * 23)

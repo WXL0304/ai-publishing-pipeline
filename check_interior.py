@@ -320,10 +320,14 @@ class Font:
                     self.widths.update(dict.fromkeys(range(max(first, 0), min(second, 65535) + 1), pdf.get(w[i + 2]) * scale))
                 i += 2 if isinstance(second, list) else 3
             cmap = pdf.decode(int(tounicode)) if isinstance(tounicode, Ref) else b""
-            for size, block in re.findall(rb"beginbf(char|range)(.*?)endbf", cmap, re.S):
-                hexes = re.findall(rb"<([0-9A-Fa-f]+)>", block)
-                step = 2 if size == b"char" else 3
-                self.spaces.update(int(hexes[n], 16) for n in range(0, len(hexes) - step + 1, step) if hexes[n + step - 1].lower() in (b"0020", b"00a0"))
+            for block in re.findall(rb"beginbfchar(.*?)endbfchar", cmap, re.S):
+                self.spaces.update(int(c, 16) for c, u in re.findall(rb"<(\w+)>\s*<(\w+)>", block) if u.lower() in (b"0020", b"00a0"))
+            for block in re.findall(rb"beginbfrange(.*?)endbfrange", cmap, re.S):
+                for lo, hi, to in re.findall(rb"<(\w+)>\s*<(\w+)>\s*(<\w+>|\[[^\]]*\])", block):
+                    lo, hi, to = int(lo, 16), int(hi, 16), [int(u, 16) for u in re.findall(rb"<(\w+)>", to)] if to[:1] == b"[" else int(to[1:-1], 16)
+                    for u in (0x20, 0xA0):
+                        n = u - to if type(to) is int else to.index(u) if u in to else -1
+                        self.spaces.update([lo + n] if 0 <= n <= hi - lo else [])
         else:
             if not isinstance(pdf.get(f.get("Widths")), list):
                 raise Unmeasured("a font without widths")
@@ -359,8 +363,9 @@ def curve(p0, p1, p2, p3):
     return out
 
 
-def corners(sub, closed, half, limit, square):
-    """The tips of the pointed joins, and of the square ends, of a line drawn with half its width given."""
+def pointed(sub, closed, half, limit, square):
+    """Points that bound the straight parts of a line drawn with half its width given: the two sides of each segment,
+    the tips of the pointed joins, and the square ends."""
     def unit(a, b):
         d = math.hypot(b[0] - a[0], b[1] - a[1])
         return ((b[0] - a[0]) / d, (b[1] - a[1]) / d) if d else None
@@ -370,6 +375,11 @@ def corners(sub, closed, half, limit, square):
         runs.append([runs[-1][-1], runs[0][0]])
     out = []
     for i, run in enumerate(runs):
+        ends = [(run[0], unit(*run[:2]), 0), (run[-1], unit(*run[-2:]), 0)]
+        if square and not closed:
+            ends += [(run[0], unit(*run[:2]), -half)] * (i == 0) + [(run[-1], unit(*run[-2:]), half)] * (i == len(runs) - 1)
+        for (x, y), (ux, uy), on in ends:
+            out += [(x + ux * on - uy * half, y + uy * on + ux * half), (x + ux * on + uy * half, y + uy * on - ux * half)]
         after = runs[(i + 1) % len(runs)] if closed or i + 1 < len(runs) else None
         if after:
             u, v = unit(*run[-2:]), unit(*after[:2])
@@ -377,9 +387,6 @@ def corners(sub, closed, half, limit, square):
             half_sine = max(1 - (tip[0] ** 2 + tip[1] ** 2) / 4, 0) ** .5
             if half_sine * limit >= 1 and (length := math.hypot(*tip)):
                 out.append((run[-1][0] + tip[0] / length * half / half_sine, run[-1][1] + tip[1] / length * half / half_sine))
-    if square and runs and not closed:
-        for (x, y), (ux, uy) in ((runs[0][0], unit(runs[0][1], runs[0][0])), (runs[-1][-1], unit(*runs[-1][-2:]))):
-            out += [(x + half * (ux - uy), y + half * (uy + ux)), (x + half * (ux + uy), y + half * (uy - ux))]
     return out
 
 
@@ -408,20 +415,34 @@ def printed(pdf, content, resources, ctm, clip, text_only, state=None, depth=0):
     lx, stack, args, path, now, clipping = Lexer(content), [], [], [], (0, 0), False
     tm = line = (1, 0, 0, 1, 0, 0)
 
-    def box(points, pen=0):  # pen: half the line width
+    def box(points):
         xs, ys = zip(*points)
-        c, m = g["clip"], g["m"]
-        dx, dy = pen * (m[0] ** 2 + m[2] ** 2) ** .5, pen * (m[1] ** 2 + m[3] ** 2) ** .5
-        b = max(min(xs) - dx, c[0]), max(min(ys) - dy, c[1]), min(max(xs) + dx, c[2]), min(max(ys) + dy, c[3])
+        c = g["clip"]
+        b = max(min(xs), c[0]), max(min(ys), c[1]), min(max(xs), c[2]), min(max(ys), c[3])
         # A flat box counts when the line itself is flat, not when a shape only touches the clip box from outside.
-        return b if all(b[i] < b[i + 2] or b[i] == b[i + 2] and max(v) + d == min(v) - d for i, v, d in ((0, xs, dx), (1, ys, dy))) else None
+        return b if all(b[i] < b[i + 2] or b[i] == b[i + 2] and max(v) == min(v) for i, v in ((0, xs), (1, ys))) else None
+
+    def grow(points):
+        """The same points, each widened by half the line width on every side."""
+        m, pen = g["m"], g["w"] / 2
+        dx, dy = pen * math.hypot(m[0], m[2]), pen * math.hypot(m[1], m[3])
+        return [(x + i * dx, y + i * dy) for x, y in points for i in (-1, 1)]
 
     def outline():
-        m = g["m"]
         for sub, _ in path:
             for seg in sub:
-                yield at(m, *seg[0])
-                yield from curve(*(at(m, *p) for p in seg)) if len(seg) == 4 else [at(m, *seg[1])]
+                yield at(g["m"], *seg[0])
+                yield from curve(*(at(g["m"], *p) for p in seg)) if len(seg) == 4 else [at(g["m"], *seg[1])]
+
+    def stroked():
+        for sub, closed in path:
+            yield from (at(g["m"], *t) for t in pointed(sub, closed, g["w"] / 2, g["M"] if g["j"] == 0 else 0, g["J"] == 2))
+            for i, seg in enumerate(sub):
+                if len(seg) == 4:
+                    yield from grow(curve(*(at(g["m"], *p) for p in seg)))
+                if g["j"] == 1 or g["J"] == 1:  # round joins, and round ends of an open line
+                    ends = [p for p, end in ((seg[0], i == 0), (seg[-1], i == len(sub) - 1)) if (g["J"] if end and not closed else g["j"]) == 1]
+                    yield from grow([at(g["m"], *p) for p in ends])
 
     while (tok := lx.next()) is not None:
         if not isinstance(tok, bytes):
@@ -436,7 +457,11 @@ def printed(pdf, content, resources, ctm, clip, text_only, state=None, depth=0):
         elif tok in (b"w", b"j", b"J", b"M"):
             g[tok.decode()] = args[-1]
         elif tok == b"gs":
-            g["w"] = pdf.get((pdf.get(table["ExtGState"].get(args[-1])) or {}).get("LW", g["w"]))
+            for key, v in (pdf.get(table["ExtGState"].get(args[-1])) or {}).items():
+                if key in ("LW", "LC", "LJ", "ML"):
+                    g[{"LW": "w", "LC": "J", "LJ": "j", "ML": "M"}[key]] = pdf.get(v)
+                elif key == "Font":
+                    g["font"], g["size"] = pdf.get(v)[0], pdf.get(pdf.get(v)[1])
         elif tok in (b"cs", b"CS"):
             g[tok.decode()] = table["ColorSpace"].get(args[-1], args[-1])
             g["f" if tok == b"cs" else "s"] = False
@@ -466,12 +491,9 @@ def printed(pdf, content, resources, ctm, clip, text_only, state=None, depth=0):
             stroke, fill = tok in b"S s B B* b b*".split() and not g["s"], tok in b"f F f* B B* b b*".split() and not g["f"]
             points = list(outline())
             if points and not text_only and (stroke or fill):
-                yield box(points, g["w"] / 2 if stroke else 0)
                 if stroke:
                     path[-1][1] |= tok in (b"s", b"b", b"b*")  # these close the last shape first
-                    tips = [t for sub, closed in path for t in corners(sub, closed, g["w"] / 2, g["M"] if g["j"] == 0 else 0, g["J"] == 2)]
-                    if tips:
-                        yield box(points + [at(g["m"], *t) for t in tips])
+                yield box(points + (list(stroked()) if stroke else []))
             if clipping:
                 g["clip"] = (box(points) if points else None) or (0, 0, -1, -1)
             path, clipping = [], False
@@ -519,17 +541,24 @@ def printed(pdf, content, resources, ctm, clip, text_only, state=None, depth=0):
                     if c not in font.spaces:
                         ink += [x, x + w]
                     x += w + (g["Tc"] + (g["Tw"] if c == 32 and not font.two else 0)) * wide
-                if ink and size and g["Tr"] not in (3, 7) and (text_only or not (g["f"] and g["Tr"] in (0, 4))):  # 3 and 7 paint nothing
+                fill, stroke = g["Tr"] in (0, 2, 4, 6), g["Tr"] in (1, 2, 5, 6)
+                if ink and size and (text_only and (fill or stroke) or fill and not g["f"] or stroke and not g["s"]):
                     m, low, high = mul(tm, g["m"]), font.low * size + g["Ts"], font.high * size + g["Ts"]
-                    yield box([at(m, *c) for c in ((min(ink), low), (max(ink), low), (min(ink), high), (max(ink), high))])
+                    points = [at(m, *c) for c in ((min(ink), low), (max(ink), low), (min(ink), high), (max(ink), high))]
+                    yield box(grow(points) if stroke else points)
                 tm = mul((1, 0, 0, 1, x, 0), tm)
         args = []
+
+
+def gutter(pages):
+    return next((inches for limit, inches in GUTTER if pages <= limit), GUTTER[-1][1])
 
 
 def near_edges(pdf, page, content, number, pages, bleed):
     """Return ([(space, side)], gap): each side where print comes closer than KDP allows, in inches from the edge of the page,
     and what stopped the measuring before the end of the page, if anything."""
-    if pdf.get(page.get("Rotate", 0)) % 360:
+    turn = pdf.get(page.get("Rotate")) or 0
+    if not isinstance(turn, (int, float)) and turn != b"null" or turn != b"null" and turn % 360:
         return [], "a rotated page"
     x0, y0, x1, y1 = [float(pdf.get(v)) for v in pdf.get(page["MediaBox"])]
     boxes, gap = [], None
@@ -544,9 +573,8 @@ def near_edges(pdf, page, content, number, pages, bleed):
         return [], gap
     left, bottom, right, top = min(b[0] for b in boxes) - x0, min(b[1] for b in boxes) - y0, x1 - max(b[2] for b in boxes), y1 - max(b[3] for b in boxes)
     inside, outside = (left, right) if number % 2 else (right, left)  # page 1 is a right-hand page, bound on its left
-    gutter = next((g for limit, g in GUTTER if pages <= limit), GUTTER[-1][1])
     least = OUTSIDE_BLEED if bleed else OUTSIDE
-    sides = ((inside, "inside", gutter), (outside, "outside", least), (top, "top", least), (bottom, "bottom", least))
+    sides = ((inside, "inside", gutter(pages)), (outside, "outside", least), (top, "top", least), (bottom, "bottom", least))
     return [(space / 72, side) for space, side, limit in sides if space / 72 < limit - .01], gap
 
 
@@ -596,8 +624,7 @@ def check(data, trim=(8.5, 11.0), min_dpi=300, bleed=False):
             f"{w:.1f} x {h:.1f} in, largest {big[1]:.1f} x {big[2]:.1f} in at {big[0]:.0f} DPI", low)
     if close:
         space, side, page = min((s, side, i) for i, v in close.items() for s, side in v)
-        gutter = next((g for limit, g in GUTTER if n <= limit), GUTTER[-1][1])
-        add("warn", "margins", f"{'text' if bleed else 'print'} is too close to an edge on {len(close)} page(s); a {n}-page book needs {gutter} in inside and "
+        add("warn", "margins", f"{'text' if bleed else 'print'} is too close to an edge on {len(close)} page(s); a {n}-page book needs {gutter(n)} in inside and "
             f"{OUTSIDE_BLEED if bleed else OUTSIDE} in on the other sides; closest {space:.2f} in from the {side} edge on page {page}", close)
     if unmeasured:
         add("note", "margins", f"check the margins of {len(unmeasured)} page(s) by eye; the script cannot fully measure: {', '.join(sorted(set(unmeasured.values())))}", unmeasured)
