@@ -63,12 +63,14 @@ class Book(unittest.TestCase):
                 ("q 200 200 99 99 re W n Q 0 0 612 792 re f", near),     # the cut ends with Q
                 ("2 0 0 2 0 0 cm 20 100 50 50 re f", far),               # scaled away from the edge
                 (".5 0 0 .5 0 0 cm 40 400 50 50 re f", near),            # scaled towards it
+                ("/S cs 1 scn 0 g 1 g 0 0 612 792 re f 0 sc 0 0 612 792 re f", near),
+                ("BT /F 20 Tf 7 Tr 300 300 Td (AA) Tj ET 0 0 612 792 re f", far),  # letters that cut a fill
                 ("0 0 m 100 100 m 200 100 l S", far),                    # a move draws nothing
                 ("-50 300 50 50 re f", far),                             # beside the page, not on it
                 ("20 w 30 300 m 30 400 l S", near),                      # half the line width
                 ("100 300 m 0 350 0 400 100 450 c S", near),             # a curve that bends 25 pt from the edge
                 ("100 300 m 20 350 20 400 100 450 c S", far)):           # its control points alone do not count
-            self.assertEqual(margins([ops] + [""] * 23), expected, ops)
+            self.assertEqual(margins([ops] + [""] * 23, FONT + "/ColorSpace<</S[/Separation/Spot/DeviceCMYK 9 0 R]>>"), expected, ops)
 
     def test_pointed_corners_and_square_ends_count(self):
         near, far = [("warn", [1])], []
@@ -102,6 +104,15 @@ class Book(unittest.TestCase):
             data = data.replace(b"xref", f"99 0 obj\n<</Type/XObject/Subtype/Form/BBox[0 0 612 792]/Length {len(form)}>>\nstream\n{form}\nendstream\nendobj\nxref".encode(), 1)
             self.assertEqual([f["pages"] for f in k.check(data)["findings"] if f["rule"] == "margins"], [expected] if expected else [], page + form)
 
+    def test_hidden_groups_and_white_masks_are_left_out(self):
+        for page, x, expected in (("/G gs /X Do", "/Subtype/Form/Group<</S/Transparency>>/BBox[0 0 612 792]", []), ("/X Do", "/Subtype/Form/Group<</S/Transparency>>/BBox[0 0 612 792]", [1]),
+                                  ("612 0 0 792 0 0 cm 1 g /X Do", "/Subtype/Image/ImageMask true/Width 9000/Height 9000", []),
+                                  ("612 0 0 792 0 0 cm 0 g /X Do", "/Subtype/Image/ImageMask true/Width 9000/Height 9000", [1])):
+            data = b.make_pdf([page] + [""] * 23).replace(b"/Resources<<>>", b"/Resources<</ExtGState<</G<</ca 0/CA 0>>>>/XObject<</X 99 0 R>>>>")
+            form = "/H gs 0 0 612 792 re f"
+            data = data.replace(b"xref", f"99 0 obj\n<<{x}/Resources<</ExtGState<</H<</ca 1>>>>>>/Length {len(form)}>>\nstream\n{form}\nendstream\nendobj\nxref".encode(), 1)
+            self.assertEqual([f["pages"] for f in k.check(data)["findings"] if f["rule"] == "margins"], [expected] if expected else [], page + x)
+
     def test_text_is_measured_and_spaces_are_not(self):
         for text, expected in (("(AAAA)", []), ("(AAAAA)", [1]), ("(AAAA    )", []), (r"(AAA\101A)", [1]), ("<41 41 41 41 41>", [1]), ("[(AAAA) -900 (A)] ", [1])):
             show = "TJ" if text.startswith("[") else "Tj"
@@ -128,6 +139,17 @@ class Book(unittest.TestCase):
             pdf = k.Pdf(data)
             pdf.objs[98] = {"Subtype": "Type0", "Encoding": "Identity-H", "DescendantFonts": [{}], "ToUnicode": k.Ref(99)}
             self.assertEqual(pdf.font(k.Ref(98)).spaces, spaces)
+
+    def test_code_32_is_not_always_a_space(self):
+        # LibreOffice numbers the letters of a font 1, 2, 3: here 3 is the space and 32 is a letter.
+        cmap = "beginbfchar <01> <0041> <03> <0020> <20> <0042> endbfchar"
+        font = "/Font<</F<</Type/Font/Subtype/TrueType/FirstChar 0/LastChar 32/Widths[" + "1000 " * 33 + "]/ToUnicode 99 0 R/FontDescriptor<</Descent 0/CapHeight 700/FontFile2 1 0 R>>>>>>"
+        for text, expected in (("<0101010303>", []), ("<0101012020>", [("warn", [1])])):
+            data = b.make_pdf([f"BT /F 20 Tf 510 300 Td {text} Tj ET"] + [""] * 23).replace(b"/Resources<<>>", f"/Resources<<{font}>>".encode())
+            data = data.replace(b"xref", f"99 0 obj\n<</Length {len(cmap)}>>\nstream\n{cmap}\nendstream\nendobj\nxref".encode(), 1)
+            self.assertEqual([(f["level"], f["pages"]) for f in k.check(data)["findings"] if f["rule"] == "margins"], expected, text)
+        pdf = k.Pdf(b.make_pdf([""] * 24))
+        self.assertEqual(k.space_codes(pdf, {"Subtype": "TrueType", "Encoding": {"Differences": [31, k.Name("space"), k.Name("A")]}}), {31})
 
     def test_what_cannot_be_measured_is_said(self):
         found = margins(["0 300 50 50 re f BI /W 1 /H 1 /BPC 8 /CS /G ID x EI"] + [""] * 23)

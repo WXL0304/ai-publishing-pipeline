@@ -299,6 +299,30 @@ def codes(token):
                   else plain.get(m[1], m[1]), raw, flags=re.S)
 
 
+def space_codes(pdf, f):
+    """The codes a font draws as an empty space. Some programs number the letters of a font 1, 2, 3, so 32 can be a letter."""
+    spaces, encoding, n = set() if f.get("Subtype") == "Type0" else {32}, pdf.get(f.get("Encoding")), 0
+    for v in pdf.get(encoding.get("Differences")) or [] if isinstance(encoding, dict) else []:
+        if isinstance(v, str):
+            (spaces.add if v in ("space", "nbspace", "uni0020", "uni00A0") else spaces.discard)(n)
+            n += 1
+        else:
+            n = pdf.get(v)
+    tounicode = f.get("ToUnicode")
+    cmap = pdf.decode(int(tounicode)) if isinstance(tounicode, Ref) else b""
+    for block in re.findall(rb"beginbfchar(.*?)endbfchar", cmap, re.S):
+        for c, u in re.findall(rb"<(\w+)>\s*<(\w+)>", block):
+            (spaces.add if u.lower() in (b"0020", b"00a0") else spaces.discard)(int(c, 16))
+    for block in re.findall(rb"beginbfrange(.*?)endbfrange", cmap, re.S):
+        for lo, hi, to in re.findall(rb"<(\w+)>\s*<(\w+)>\s*(<\w+>|\[[^\]]*\])", block):
+            lo, hi, to = int(lo, 16), int(hi, 16), [int(u, 16) for u in re.findall(rb"<(\w+)>", to)] if to[:1] == b"[" else int(to[1:-1], 16)
+            spaces -= {c for c in spaces if lo <= c <= hi}
+            for u in (0x20, 0xA0):
+                k = u - to if type(to) is int else to.index(u) if u in to else -1
+                spaces.update([lo + k] if 0 <= k <= hi - lo else [])
+    return spaces
+
+
 class Font:
     """Advance widths, height and space codes of one font, in text space units."""
 
@@ -306,11 +330,11 @@ class Font:
         f = pdf.get(ref)
         self.two = f.get("Subtype") == "Type0"
         scale = (pdf.get(f.get("FontMatrix")) or [.001])[0]
-        self.widths, self.spaces = {}, set() if self.two else {32}
+        self.widths, self.spaces = {}, space_codes(pdf, f)
         if self.two:
             if pdf.get(f.get("Encoding")) != "Identity-H":
                 raise Unmeasured("a font with an unusual encoding")
-            f, tounicode = pdf.get(pdf.get(f["DescendantFonts"])[0]), f.get("ToUnicode")
+            f = pdf.get(pdf.get(f["DescendantFonts"])[0])
             self.default, w, i = pdf.get(f.get("DW", 1000)) * scale, pdf.get(f.get("W")) or [], 0
             while i < len(w):
                 first, second = pdf.get(w[i]), pdf.get(w[i + 1])
@@ -319,15 +343,6 @@ class Font:
                 else:
                     self.widths.update(dict.fromkeys(range(max(first, 0), min(second, 65535) + 1), pdf.get(w[i + 2]) * scale))
                 i += 2 if isinstance(second, list) else 3
-            cmap = pdf.decode(int(tounicode)) if isinstance(tounicode, Ref) else b""
-            for block in re.findall(rb"beginbfchar(.*?)endbfchar", cmap, re.S):
-                self.spaces.update(int(c, 16) for c, u in re.findall(rb"<(\w+)>\s*<(\w+)>", block) if u.lower() in (b"0020", b"00a0"))
-            for block in re.findall(rb"beginbfrange(.*?)endbfrange", cmap, re.S):
-                for lo, hi, to in re.findall(rb"<(\w+)>\s*<(\w+)>\s*(<\w+>|\[[^\]]*\])", block):
-                    lo, hi, to = int(lo, 16), int(hi, 16), [int(u, 16) for u in re.findall(rb"<(\w+)>", to)] if to[:1] == b"[" else int(to[1:-1], 16)
-                    for u in (0x20, 0xA0):
-                        n = u - to if type(to) is int else to.index(u) if u in to else -1
-                        self.spaces.update([lo + n] if 0 <= n <= hi - lo else [])
         else:
             if not isinstance(pdf.get(f.get("Widths")), list):
                 raise Unmeasured("a font without widths")
@@ -336,7 +351,7 @@ class Font:
         if not self.two:
             self.default = pdf.get(d.get("MissingWidth", 0)) * scale
         self.low = min(0, pdf.get(d.get("Descent", 0))) * .001
-        self.high = max(pdf.get(d.get("CapHeight", 0)), 700) * .001  # some programs write a cap height that is far too small
+        self.high = max(pdf.get(d.get("CapHeight", 0)), 760) * .001  # tall small letters such as l; some programs also write a cap height that is far too small
         if f.get("Subtype") == "Type3":  # these fonts have their own scale, and the descriptor may not follow it
             y = [pdf.get(v) * pdf.get(pdf.get(f["FontMatrix"])[3]) for v in pdf.get(f["FontBBox"])[1::2]]
             self.low, self.high = min(y), max(y)
@@ -355,6 +370,9 @@ def curve(p0, p1, p2, p3):
     """Points that bound a Bezier curve: its end and its turning points, not its control points."""
     out = [p3]
     for i in (0, 1):
+        low, high = min(p0[i], p3[i]), max(p0[i], p3[i])
+        if low <= p1[i] <= high and low <= p2[i] <= high:
+            continue  # it does not turn outside its ends
         a, b, c = p3[i] - 3 * p2[i] + 3 * p1[i] - p0[i], 2 * (p2[i] - 2 * p1[i] + p0[i]), p1[i] - p0[i]
         root = max(b * b - 4 * a * c, 0) ** .5
         for t in ([(-b + root) / (2 * a), (-b - root) / (2 * a)] if abs(a) > 1e-9 else [-c / b] if b else []):
@@ -414,6 +432,7 @@ def printed(pdf, content, resources, ctm, clip, text_only, state=None, depth=0):
     # The path is a list of [segments, closed]; a segment is the 2 points of a line or the 4 of a curve, before the matrix.
     lx, stack, args, path, now, clipping = Lexer(content), [], [], [], (0, 0), False
     tm = line = (1, 0, 0, 1, 0, 0)
+    cut = []
 
     def box(points):
         xs, ys = zip(*points)
@@ -473,8 +492,10 @@ def printed(pdf, content, resources, ctm, clip, text_only, state=None, depth=0):
             g["f" if tok == b"cs" else "s"] = False
         elif tok in (b"g", b"rg", b"k", b"sc", b"scn"):
             g["f"] = white(pdf, tok, args, g["cs"])
+            g["cs"] = g["cs"] if tok in (b"sc", b"scn") else "DeviceGray"  # only its kind matters
         elif tok in (b"G", b"RG", b"K", b"SC", b"SCN"):
             g["s"] = white(pdf, tok, args, g["CS"])
+            g["CS"] = g["CS"] if tok in (b"SC", b"SCN") else "DeviceGray"
         elif tok == b"m":
             now = tuple(args[-2:])
             path.append([[], False])
@@ -510,7 +531,7 @@ def printed(pdf, content, resources, ctm, clip, text_only, state=None, depth=0):
         elif tok == b"Do" and args[-1] in table["XObject"]:
             ref = table["XObject"][args[-1]]
             x = pdf.get(ref)
-            if x.get("Subtype") == "Image" and not text_only and g["ca"]:
+            if x.get("Subtype") == "Image" and not text_only and g["ca"] and not (g["f"] and pdf.get(x.get("ImageMask")) == b"true"):
                 yield box([at(g["m"], *c) for c in ((0, 0), (1, 0), (0, 1), (1, 1))])
             elif x.get("Subtype") == "Form":
                 if depth >= 8:
@@ -518,10 +539,14 @@ def printed(pdf, content, resources, ctm, clip, text_only, state=None, depth=0):
                 m = mul(pdf.get(x.get("Matrix")) or (1, 0, 0, 1, 0, 0), g["m"])
                 x0, y0, x1, y1 = [pdf.get(v) for v in pdf.get(x["BBox"])]
                 inner = box([at(m, *c) for c in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))])
-                if inner:
-                    yield from printed(pdf, pdf.decode(int(ref)), x.get("Resources", resources), m, inner, text_only, g, depth + 1)
+                group = {**g, "ca": 1, "CA": 1} if "Group" in x else g  # a group is made on its own first, then drawn with the opacity of the page
+                if inner and (group is g or g["ca"]):
+                    yield from printed(pdf, pdf.decode(int(ref)), x.get("Resources", resources), m, inner, text_only, group, depth + 1)
         elif tok == b"BT":
             tm = line = (1, 0, 0, 1, 0, 0)
+            cut = []
+        elif tok == b"ET" and cut:  # letters used as a clip
+            g["clip"], cut = box(cut) or (0, 0, -1, -1), []
         elif tok == b"Tf":
             g["font"], g["size"] = table["Font"].get(args[-2]), args[-1]
         elif tok in (b"Tc", b"Tw", b"Tz", b"TL", b"Ts", b"Tr"):
@@ -548,6 +573,9 @@ def printed(pdf, content, resources, ctm, clip, text_only, state=None, depth=0):
                         ink += [x, x + w]
                     x += w + (g["Tc"] + (g["Tw"] if c == 32 and not font.two else 0)) * wide
                 fill, stroke = g["Tr"] in (0, 2, 4, 6) and g["ca"], g["Tr"] in (1, 2, 5, 6) and g["CA"]
+                if g["Tr"] >= 4:
+                    m = mul(tm, g["m"])
+                    cut += [at(m, *c) for c in ((min(ink, default=0), font.low * size + g["Ts"]), (max(ink, default=0), font.high * size + g["Ts"]))]
                 if ink and size and (text_only and (fill or stroke) or fill and not hidden("f") or stroke and not hidden("s")):
                     m, low, high = mul(tm, g["m"]), font.low * size + g["Ts"], font.high * size + g["Ts"]
                     points = [at(m, *c) for c in ((min(ink), low), (max(ink), low), (min(ink), high), (max(ink), high))]
@@ -667,7 +695,7 @@ def main(argv=None):
             raise ValueError("trim must look like 8.5x11")
         with open(a.pdf, "rb") as f:
             r = check(f.read(), trim, a.min_dpi, a.bleed)
-    except (OSError, PdfError, ValueError, KeyError, TypeError, AttributeError, IndexError, zlib.error) as e:
+    except (OSError, PdfError, ValueError, KeyError, TypeError, AttributeError, IndexError, zlib.error, RecursionError) as e:
         print(f"Could not check the file: {e}", file=sys.stderr)
         return 2
     if a.json:
