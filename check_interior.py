@@ -404,6 +404,8 @@ class Outlines:
         at, after = (self.u32(self.loca + 4 * g) if self.long else 2 * self.u16(self.loca + 2 * g) for g in (glyph, glyph + 1))
         if at == after:
             return ()
+        if at > after or self.glyf + at + 10 > len(self.d):  # a damaged font
+            return None
         return tuple(int.from_bytes(self.d[self.glyf + at + k:self.glyf + at + k + 2], "big", signed=True) * self.scale for k in (2, 4, 6, 8))
 
 
@@ -610,7 +612,7 @@ def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
             yield from (at(g["m"], *t) for t in pointed(sub, closed, g["w"] / 2, g["M"] if g["j"] == 0 else 0, g["J"] == 2))
             for i, seg in enumerate(sub):
                 if len(seg) == 4:
-                    yield from grow(curve(*(at(g["m"], *p) for p in seg)))
+                    yield from grow([at(g["m"], *seg[0]), *curve(*(at(g["m"], *p) for p in seg))])
                 if g["J"] == 2 and len(sub) == 1 and len(set(seg)) == 1:  # a dot: a square end without a line
                     yield from grow([at(g["m"], *seg[0])])
                 if g["j"] == 1 or g["J"] == 1:  # round joins, and round ends of an open line
@@ -671,9 +673,9 @@ def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
                 if stroke:
                     path[-1][1] |= tok in (b"s", b"b", b"b*")  # these close the last shape first
                 yield from found("art", points + (list(stroked()) if stroke else []))
-            if clipping:
-                g["shaped"] = g["shaped"] or bool(points) and not upright()
-                g["clip"] = (box(points) if points else None) or (0, 0, -1, -1)
+            if clipping and points:  # renderers ignore a cut without a path
+                g["shaped"] = g["shaped"] or not upright()
+                g["clip"] = box(points) or (0, 0, -1, -1)
             path, clipping = [], False
         elif tok == b"sh" and g["ca"]:
             yield from found("art", [g["clip"][:2], g["clip"][2:]])

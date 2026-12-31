@@ -70,7 +70,9 @@ class Book(unittest.TestCase):
                 ("-50 300 50 50 re f", far),                             # beside the page, not on it
                 ("20 w 30 300 m 30 400 l S", near),                      # half the line width
                 ("100 300 m 0 350 0 400 100 450 c S", near),             # a curve that bends 25 pt from the edge
-                ("100 300 m 20 350 20 400 100 450 c S", far)):           # its control points alone do not count
+                ("100 300 m 20 350 20 400 100 450 c S", far),
+                ("6 w 300 19 m 300 20 302 20 500 60 c S", near),         # the thick start of a curve
+                ("W n 2 300 50 50 re f", near)):                         # a cut without a path           # its control points alone do not count
             self.assertEqual(margins([ops] + [""] * 23, FONT + "/ColorSpace<</S[/Separation/Spot/DeviceCMYK 9 0 R]>>"), expected, ops)
 
     def test_pointed_corners_and_square_ends_count(self):
@@ -172,6 +174,8 @@ class Book(unittest.TestCase):
             self.assertIsNone(o.simple(66, encoding, {}))
             self.assertEqual([round(v, 3) for v in o.box(1)], [-.2, -.1, .9, .8])
             self.assertEqual((o.box(2), o.box(3)), ((), None))
+            o.glyf = len(o.d) - 5
+            self.assertIsNone(o.box(1))  # the file ends too early
         # On the page: the letter is 10 wide but is drawn from 4 before its start to 18 after it, and the page needs 18 free on the right.
         cid = "/Font<</F<</Subtype/Type0/Encoding/Identity-H/DescendantFonts[<</DW 500/FontDescriptor<</FontFile2 98 0 R>>>>]>>>>"
         for x, text, expected in ((577, "0001", [("warn", [1])]), (575, "0001", []), (575, "00010002", []), (28, "0001", [("warn", [1])]), (32, "0001", [])):
