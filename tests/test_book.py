@@ -1,4 +1,5 @@
 import sys
+import struct
 import unittest
 from pathlib import Path
 
@@ -120,9 +121,69 @@ class Book(unittest.TestCase):
 
     def test_a_bleed_book_is_judged_on_its_text_only(self):
         art, text = "0 0 612 792 re f", "BT /F 20 Tf 300 22 Td (A) Tj ET"
-        self.assertEqual(margins([art] * 24, FONT, bleed=True), [])
+        self.assertEqual(margins([art] * 24, FONT, bleed=True), [("note", list(range(1, 25)))])  # it may have letters in it, so a person must look
+        self.assertEqual(margins(["200 300 50 50 re f"] * 24, FONT, bleed=True), [])
+        number = b.number(8, 10, 300, 30)
+        self.assertEqual(margins([number] + [""] * 23, FONT, bleed=True), [("note", [1])])  # this program draws its numbers as lines
         self.assertEqual(margins([text] + [""] * 23, FONT, bleed=True), [("warn", [1])])  # 0.31 in: enough without bleed, not with it
         self.assertEqual(margins([text] + [""] * 23, FONT), [])
+
+    def test_every_page_and_side_is_listed(self):
+        found = [f for f in k.check(b.make_pdf(["5 5 50 50 re f"] * 32))["findings"] if f["rule"] == "margins"]
+        self.assertEqual(found[0]["pages"], list(range(1, 33)))
+        self.assertEqual(len(found[0]["sides"]), 64)
+        self.assertEqual(found[0]["sides"][0], {"page": 1, "side": "inside", "distance": .069, "needed": .375})
+        self.assertEqual(found[0]["sides"][2], {"page": 2, "side": "outside", "distance": .069, "needed": .25})
+        self.assertEqual(k.listed([1, 2, 3, 5]), "1-3, 5")
+        self.assertIn("and 10 more", k.listed(range(1, 100, 2)))
+
+    def test_a_hair_under_the_limit_is_a_note(self):
+        for inches, expected in ((.36, [("warn", [1])]), (.368, [("note", [1])]), (.375, [])):
+            self.assertEqual(margins([f"{inches * 72} 300 50 50 re f"] + [""] * 23), expected, inches)
+
+    def test_art_cut_to_a_shape_is_a_note(self):
+        triangle = "0 0 m 300 0 l 0 300 l h W n "
+        self.assertEqual(margins([triangle + "290 290 50 50 re f"] + [""] * 23), [])  # outside the box of the shape
+        self.assertEqual(margins([triangle + "10 250 280 40 re f"] + [""] * 23), [("note", [1])])
+        self.assertEqual(margins(["200 200 99 99 re W n .7 .7 -.7 .7 0 0 cm 0 0 900 900 re f"] + [""] * 23), [])  # an upright cut
+
+    def test_page_boxes_and_units_are_mentioned(self):
+        for extra, expected in (("/CropBox[0 0 612 792]", []), ("/CropBox[36 36 576 756]", [("note", [1])]), ("/UserUnit 2", [("note", [1])]), ("/UserUnit 1", [])):
+            data = b.make_pdf(["300 300 9 9 re f"] + [""] * 23).replace(b"/Contents 4 0 R", f"{extra}/Contents 4 0 R".encode())
+            self.assertEqual([(f["level"], f["pages"]) for f in k.check(data)["findings"] if f["rule"] == "margins"], expected, extra)
+
+    def test_letters_are_measured_by_their_outlines(self):
+        # A small TrueType font: letter 1 reaches from -200 to 900 although it is 500 wide; letter 2 is empty.
+        def font(cmap):
+            glyf = struct.pack(">5h", 1, -200, -100, 900, 800) + b"\0\0"
+            head = b"\0" * 18 + struct.pack(">H", 1000) + b"\0" * 30 + struct.pack(">H", 0) + b"\0\0"
+            tables = {b"head": head, b"maxp": b"\0\1\0\0\0\3", b"loca": struct.pack(">4H", 0, 0, len(glyf) // 2, len(glyf) // 2), b"glyf": glyf, b"cmap": cmap}
+            data, at = struct.pack(">4s4H", b"\0\1\0\0", len(tables), 0, 0, 0), 12 + 16 * len(tables)
+            for name, table in tables.items():
+                data += name + struct.pack(">3I", 0, at, len(table))
+                at += len(table)
+            return data + b"".join(tables.values())
+        four = struct.pack(">7H", 4, 32, 0, 4, 0, 0, 0) + struct.pack(">2H", 65, 0xFFFF) + b"\0\0" + struct.pack(">2H", 65, 0xFFFF) + struct.pack(">2H", 1 - 65 & 0xFFFF, 1) + b"\0" * 4
+        six, zero = struct.pack(">5H", 6, 12, 0, 65, 1) + b"\0\1", struct.pack(">3H", 0, 262, 0) + bytes(65) + b"\1" + bytes(190)
+        for platform, table, encoding in (((3, 1), four, "WinAnsiEncoding"), ((1, 0), six, None), ((1, 0), zero, None), ((3, 0), four, None)):
+            o = k.Outlines(font(struct.pack(">4HI", 0, 1, *platform, 12) + table))
+            self.assertEqual(o.simple(65, encoding), 1, (platform, encoding))
+            self.assertIsNone(o.simple(66, encoding))
+            self.assertEqual([round(v, 3) for v in o.box(1)], [-.2, -.1, .9, .8])
+            self.assertEqual((o.box(2), o.box(3)), ((), None))
+        # On the page: the letter is 10 wide but is drawn from 4 before its start to 18 after it, and the page needs 18 free on the right.
+        cid = "/Font<</F<</Subtype/Type0/Encoding/Identity-H/DescendantFonts[<</DW 500/FontDescriptor<</FontFile2 98 0 R>>>>]>>>>"
+        for x, text, expected in ((577, "0001", [("warn", [1])]), (575, "0001", []), (575, "00010002", []), (28, "0001", [("warn", [1])]), (32, "0001", [])):
+            data = b.make_pdf([f"BT /F 20 Tf {x} 300 Td <{text}> Tj ET"] + [""] * 23).replace(b"/Resources<<>>", f"/Resources<<{cid}>>".encode())
+            file = font(four).hex()
+            data = data.replace(b"xref", f"98 0 obj\n<</Filter/ASCIIHexDecode/Length {len(file)}>>\nstream\n{file}\nendstream\nendobj\nxref".encode(), 1)
+            pdf_font = [(f["level"], f["pages"]) for f in k.check(data)["findings"] if f["rule"] == "margins"]
+            self.assertEqual(pdf_font, expected, (x, text))
+
+    def test_a_slanted_font_without_outlines_gets_some_room(self):
+        slanted = FONT.replace("/CapHeight 700", "/CapHeight 700/ItalicAngle -12")
+        for resources, expected in ((FONT, []), (slanted, [("warn", [1])])):
+            self.assertEqual(margins(["BT /F 40 Tf 552 300 Td (A) Tj ET"] + [""] * 23, resources), expected)
 
     def test_strange_files_do_not_stop_the_check(self):
         self.assertEqual(margins(["1" + "0" * 400 + " 0 0 1.5 0 0 cm 300 300 9 9 re S"] + [""] * 23), [("note", [1])])

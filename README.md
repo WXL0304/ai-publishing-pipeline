@@ -41,13 +41,27 @@ out/book.pdf: 8 puzzles, 146 shapes
 
 ### Margins
 
-KDP wants 0.375 to 0.875 in on the bound side, more as the book gets thicker, and 0.25 in on the other three ([KDP Help](https://kdp.amazon.com/en_US/help/topic/GVBQ3CMEQW3W2VL6), copy saved on 27 October 2026). The checker works out where every shape, picture and line of text lands and names the pages that come closer. This is its answer when the frame of the sample puzzles is moved 0.36 in to the left:
+KDP wants 0.375 to 0.875 in on the bound side, more as the book gets thicker, and 0.25 in on the other three ([KDP Help](https://kdp.amazon.com/en_US/help/topic/GVBQ3CMEQW3W2VL6), copy saved on 27 October 2026). The checker works out where every shape, picture and line of text lands and names the pages that come closer. This is its answer when every frame in the sample book is moved 0.36 in to the left:
 
 ```
-  WARN  margins: print is too close to an edge on 16 page(s); a 26-page book needs 0.375 in inside and 0.25 in on the other sides; closest 0.13 in from the inside edge on page 3 (pages 3, 5, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 24, 25, 26)
+  WARN  margins: print is too close to an edge on 17 page(s); a 26-page book needs 0.375 in inside and 0.25 in on the other sides; closest 0.11 in from the inside edge on page 1 (pages 1, 3, 5, 7, 9, 11, 13, 15, 17, 19-26)
+          page 1, inside: 0.112 in, needs 0.375
+          page 3, inside: 0.126 in, needs 0.375
+          page 5, inside: 0.126 in, needs 0.375
+          ...
 ```
 
-It is a warning, not a failure, because positions are estimates. A line of text is measured from below its descenders to the top of its tall letters, so an accent on a capital is left out. Print that is covered by something else still counts. A picture counts its white border, so a book of full-page pictures gets a warning on every page. Fully transparent shapes are left out. If a page uses something the script cannot measure, such as a font without a width table or a comment, a note names the page to check by eye. For a book with art that runs off the page, pass the page size with bleed and add `--bleed`, such as `--trim 8.625x11.25 --bleed`. Then only text is checked, against 0.375 in on the outer sides. KDP does not say where that is measured from; the script measures from the edge of the larger page.
+It prints up to 20 sides like that; `--json` has every page and side, with the distance and what is needed. The result is a warning, not a failure, because this is a measurement of the drawing commands and not of the printed page:
+
+| How sure | What | What you see |
+|---|---|---|
+| Measured closely | Shapes, lines, letters of TrueType fonts (by their outlines), pictures as a whole | A warning with page, side and distance |
+| Estimated | Letters of other fonts, by their width and usual height; slanted ones get some extra room, but an accent on a capital is left out | The same warning |
+| Too close to call | Anything less than 0.01 in under a limit | A note |
+| Not measured | Rotated pages, crop boxes, pages with their own unit, comments and form fields, fonts without widths, print cut to a shape other than an upright rectangle near an edge | A note that names the page, for a person to look at |
+| Counted although you may not see it | The white border of a picture, print covered by something else. A book of full-page pictures gets a warning on every page | A warning |
+
+White or fully transparent print is left out. For a book with art that runs off the page, pass the page size with bleed and add `--bleed`, such as `--trim 8.625x11.25 --bleed`. Then text is checked against 0.375 in on the outer sides. The script cannot tell whether art has letters or numbers in it, as this program draws its own, so it names every page with art near an edge for you to look at. KDP does not say where the 0.375 in is measured from; the script measures from the edge of the larger page.
 
 The idea of turning PDF drawing commands into boxes comes from [pdfplumber](https://github.com/jsvine/pdfplumber) and [pdfminer.six](https://github.com/pdfminer/pdfminer.six). No code was copied.
 
