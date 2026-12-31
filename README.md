@@ -47,7 +47,7 @@ KDP wants 0.375 to 0.875 in on the bound side, more as the book gets thicker, an
   WARN  margins: print is too close to an edge on 16 page(s); a 26-page book needs 0.375 in inside and 0.25 in on the other sides; closest 0.13 in from the inside edge on page 3 (pages 3, 5, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 24, 25, 26)
 ```
 
-It is a warning, not a failure, because positions are estimates: a line of text counts its full letter height, and a picture counts its white border. If a page uses something the script cannot measure, a note names the page to check by eye. For a book with art that runs off the page, pass the page size with bleed and add `--bleed`, such as `--trim 8.625x11.25 --bleed`. Then only text is checked, against 0.375 in on the outer sides.
+It is a warning, not a failure, because positions are estimates. A line of text is measured from below its descenders to the top of its capitals, so an accent on a capital is left out. A picture counts its white border, so a book of full-page pictures gets a warning on every page. If a page uses something the script cannot measure, such as a font without a width table, a note names the page to check by eye. For a book with art that runs off the page, pass the page size with bleed and add `--bleed`, such as `--trim 8.625x11.25 --bleed`. Then only text is checked, against 0.375 in on the outer sides. KDP does not say where that is measured from; the script measures from the edge of the larger page.
 
 The idea of turning PDF drawing commands into boxes comes from [pdfplumber](https://github.com/jsvine/pdfplumber) and [pdfminer.six](https://github.com/pdfminer/pdfminer.six). No code was copied.
 
@@ -111,6 +111,7 @@ Where points were lost, and how to win them back:
 ## Limits
 
 - The demo draws simple shapes. The private workflow uses AI-generated art and a person approves each page.
+- `build_book.py` always leaves about 0.47 in on the inside. That is enough for up to 150 pages; the print check warns about longer books.
 - It makes the interior only, not a cover, and it does not upload anything.
 - Passing these checks does not guarantee that KDP accepts a book. KDP also asks publishers to declare AI-generated content.
 

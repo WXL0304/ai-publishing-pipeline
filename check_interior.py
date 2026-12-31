@@ -9,6 +9,7 @@ Limits come from KDP help pages read on 2026-12-15 (see SKILL.md); the margin li
 import argparse
 import base64
 import json
+import math
 import re
 import sys
 import zlib
@@ -316,7 +317,7 @@ class Font:
                 if isinstance(second, list):
                     self.widths.update({first + n: pdf.get(v) * scale for n, v in enumerate(second)})
                 else:
-                    self.widths.update(dict.fromkeys(range(first, second + 1), pdf.get(w[i + 2]) * scale))
+                    self.widths.update(dict.fromkeys(range(max(first, 0), min(second, 65535) + 1), pdf.get(w[i + 2]) * scale))
                 i += 2 if isinstance(second, list) else 3
             cmap = pdf.decode(int(tounicode)) if isinstance(tounicode, Ref) else b""
             for size, block in re.findall(rb"beginbf(char|range)(.*?)endbf", cmap, re.S):
@@ -358,25 +359,53 @@ def curve(p0, p1, p2, p3):
     return out
 
 
+def corners(sub, closed, half, limit, square):
+    """The tips of the pointed joins, and of the square ends, of a line drawn with half its width given."""
+    def unit(a, b):
+        d = math.hypot(b[0] - a[0], b[1] - a[1])
+        return ((b[0] - a[0]) / d, (b[1] - a[1]) / d) if d else None
+
+    runs = [r for seg in sub if (r := [p for i, p in enumerate(seg) if not i or p != seg[i - 1]])[1:]]
+    if closed and runs and runs[-1][-1] != runs[0][0]:
+        runs.append([runs[-1][-1], runs[0][0]])
+    out = []
+    for i, run in enumerate(runs):
+        after = runs[(i + 1) % len(runs)] if closed or i + 1 < len(runs) else None
+        if after:
+            u, v = unit(*run[-2:]), unit(*after[:2])
+            tip = (u[0] - v[0], u[1] - v[1])  # as long as twice the cosine of half the angle between the lines
+            half_sine = max(1 - (tip[0] ** 2 + tip[1] ** 2) / 4, 0) ** .5
+            if half_sine * limit >= 1 and (length := math.hypot(*tip)):
+                out.append((run[-1][0] + tip[0] / length * half / half_sine, run[-1][1] + tip[1] / length * half / half_sine))
+    if square and runs and not closed:
+        for (x, y), (ux, uy) in ((runs[0][0], unit(runs[0][1], runs[0][0])), (runs[-1][-1], unit(*runs[-1][-2:]))):
+            out += [(x + half * (ux - uy), y + half * (uy + ux)), (x + half * (ux + uy), y + half * (uy - ux))]
+    return out
+
+
 def white(pdf, op, args, space):
-    """True if a fill or stroke color is plain white, which leaves no ink on the paper."""
+    """True if a color leaves no ink on the paper: plain white, or a spot color at 0%."""
     if op in (b"sc", b"scn", b"SC", b"SCN"):
         s = pdf.get(space)
-        if isinstance(s, list) and s and pdf.get(s[0]) == "ICCBased":
-            s = {1: "DeviceGray", 3: "DeviceRGB", 4: "DeviceCMYK"}.get(pdf.get(pdf.get(s[1]).get("N")))
-        if s not in ("DeviceGray", "DeviceRGB", "DeviceCMYK"):
+        kind = pdf.get(s[0]) if isinstance(s, list) and s else s
+        if kind in ("Separation", "DeviceN"):
+            return bool(args) and all(a == 0 for a in args)
+        if kind == "ICCBased" and pdf.get(pdf.get(s[1]).get("N")) not in (1, 3, 4) or kind not in (
+                "ICCBased", "CalGray", "CalRGB", "DeviceGray", "DeviceRGB", "DeviceCMYK"):
             return False
     return bool(args) and all(not isinstance(a, str) and (a <= .005 if len(args) == 4 else a >= .995) for a in args)  # some programs write .99999
 
 
-def printed(pdf, content, resources, ctm, clip, text_only, depth=0):
+def printed(pdf, content, resources, ctm, clip, text_only, state=None, depth=0):
     """Yield the box (x0, y0, x1, y1) of everything painted on a page, cut to the clipping area."""
     res = pdf.get(resources) or {}
     table = {k: pdf.get(res.get(k)) or {} for k in ("XObject", "Font", "ExtGState", "ColorSpace")}
-    # Graphics state: matrix, clip box, line width, white fill, white stroke, color spaces, font, size, and the text settings Tc Tw Tz TL Ts Tr.
-    g = {"m": ctm, "clip": clip, "w": 1, "f": False, "s": False, "cs": "DeviceGray", "CS": "DeviceGray", "font": None, "size": 0,
-         "Tc": 0, "Tw": 0, "Tz": 100, "TL": 0, "Ts": 0, "Tr": 0}
-    lx, stack, args, path, now, start, clipping = Lexer(content), [], [], [], (0, 0), (0, 0), False
+    # Graphics state: line width, join, cap and miter limit; white fill, white stroke, color spaces, font, size; the text
+    # settings Tc Tw Tz TL Ts Tr; matrix and clip box. A form starts with the state of the page that draws it.
+    g = {"w": 1, "j": 0, "J": 0, "M": 10, "f": False, "s": False, "cs": "DeviceGray", "CS": "DeviceGray", "font": None, "size": 0,
+         "Tc": 0, "Tw": 0, "Tz": 100, "TL": 0, "Ts": 0, "Tr": 0, **(state or {}), "m": ctm, "clip": clip}
+    # The path is a list of [segments, closed]; a segment is the 2 points of a line or the 4 of a curve, before the matrix.
+    lx, stack, args, path, now, clipping = Lexer(content), [], [], [], (0, 0), False
     tm = line = (1, 0, 0, 1, 0, 0)
 
     def box(points, pen=0):  # pen: half the line width
@@ -384,7 +413,15 @@ def printed(pdf, content, resources, ctm, clip, text_only, depth=0):
         c, m = g["clip"], g["m"]
         dx, dy = pen * (m[0] ** 2 + m[2] ** 2) ** .5, pen * (m[1] ** 2 + m[3] ** 2) ** .5
         b = max(min(xs) - dx, c[0]), max(min(ys) - dy, c[1]), min(max(xs) + dx, c[2]), min(max(ys) + dy, c[3])
-        return b if b[0] <= b[2] and b[1] <= b[3] else None
+        # A flat box counts when the line itself is flat, not when a shape only touches the clip box from outside.
+        return b if all(b[i] < b[i + 2] or b[i] == b[i + 2] and max(v) + d == min(v) - d for i, v, d in ((0, xs, dx), (1, ys, dy))) else None
+
+    def outline():
+        m = g["m"]
+        for sub, _ in path:
+            for seg in sub:
+                yield at(m, *seg[0])
+                yield from curve(*(at(m, *p) for p in seg)) if len(seg) == 4 else [at(m, *seg[1])]
 
     while (tok := lx.next()) is not None:
         if not isinstance(tok, bytes):
@@ -396,8 +433,8 @@ def printed(pdf, content, resources, ctm, clip, text_only, depth=0):
             g = stack.pop()
         elif tok == b"cm":
             g["m"] = mul(args[-6:], g["m"])
-        elif tok == b"w":
-            g["w"] = args[-1]
+        elif tok in (b"w", b"j", b"J", b"M"):
+            g[tok.decode()] = args[-1]
         elif tok == b"gs":
             g["w"] = pdf.get((pdf.get(table["ExtGState"].get(args[-1])) or {}).get("LW", g["w"]))
         elif tok in (b"cs", b"CS"):
@@ -407,29 +444,36 @@ def printed(pdf, content, resources, ctm, clip, text_only, depth=0):
             g["f"] = white(pdf, tok, args, g["cs"])
         elif tok in (b"G", b"RG", b"K", b"SC", b"SCN"):
             g["s"] = white(pdf, tok, args, g["CS"])
-        elif tok in (b"m", b"l"):
-            now = at(g["m"], *args[-2:])
-            start = now if tok == b"m" else start
-            path.append(now)
-        elif tok in (b"c", b"v", b"y"):
-            p = [at(g["m"], args[i], args[i + 1]) for i in range(0, len(args) - 1, 2)]
-            p = [now, *p] if tok == b"c" else [now, now, *p] if tok == b"v" else [now, *p, p[-1]]
-            path += curve(*p)
+        elif tok == b"m":
+            now = tuple(args[-2:])
+            path.append([[], False])
+        elif tok in (b"l", b"c", b"v", b"y"):
+            p = [tuple(args[i:i + 2]) for i in range(0, len(args) - 1, 2)]
+            if path[-1][1]:  # drawing goes on from the start of a closed shape
+                path.append([[], False])
+            path[-1][0].append([now, p[-1]] if tok == b"l" else [now, *p] if tok == b"c" else [now, now, *p] if tok == b"v" else [now, *p, p[-1]])
             now = p[-1]
-        elif tok == b"h":
-            now = start
+        elif tok == b"h" and path and path[-1][0]:
+            path[-1][1], now = True, path[-1][0][0][0]
         elif tok == b"re":
             x, y, w, h = args[-4:]
-            path += [at(g["m"], *c) for c in ((x, y), (x + w, y), (x, y + h), (x + w, y + h))]
-            now = start = path[-4]
+            c = [(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)]
+            path.append([[c[i:i + 2] for i in range(4)], True])
+            now = c[0]
         elif tok in (b"W", b"W*"):
             clipping = True
         elif tok in (b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"n"):
             stroke, fill = tok in b"S s B B* b b*".split() and not g["s"], tok in b"f F f* B B* b b*".split() and not g["f"]
-            if path and not text_only and (stroke or fill):
-                yield box(path, g["w"] / 2 if stroke else 0)
+            points = list(outline())
+            if points and not text_only and (stroke or fill):
+                yield box(points, g["w"] / 2 if stroke else 0)
+                if stroke:
+                    path[-1][1] |= tok in (b"s", b"b", b"b*")  # these close the last shape first
+                    tips = [t for sub, closed in path for t in corners(sub, closed, g["w"] / 2, g["M"] if g["j"] == 0 else 0, g["J"] == 2)]
+                    if tips:
+                        yield box(points + [at(g["m"], *t) for t in tips])
             if clipping:
-                g["clip"] = (box(path) if path else None) or (0, 0, -1, -1)
+                g["clip"] = (box(points) if points else None) or (0, 0, -1, -1)
             path, clipping = [], False
         elif tok == b"sh" and not text_only:
             yield box([g["clip"][:2], g["clip"][2:]])
@@ -447,7 +491,7 @@ def printed(pdf, content, resources, ctm, clip, text_only, depth=0):
                 x0, y0, x1, y1 = [pdf.get(v) for v in pdf.get(x["BBox"])]
                 inner = box([at(m, *c) for c in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))])
                 if inner:
-                    yield from printed(pdf, pdf.decode(int(ref)), x.get("Resources", resources), m, inner, text_only, depth + 1)
+                    yield from printed(pdf, pdf.decode(int(ref)), x.get("Resources", resources), m, inner, text_only, g, depth + 1)
         elif tok == b"BT":
             tm = line = (1, 0, 0, 1, 0, 0)
         elif tok == b"Tf":
@@ -475,7 +519,7 @@ def printed(pdf, content, resources, ctm, clip, text_only, depth=0):
                     if c not in font.spaces:
                         ink += [x, x + w]
                     x += w + (g["Tc"] + (g["Tw"] if c == 32 and not font.two else 0)) * wide
-                if ink and g["Tr"] not in (3, 7):  # 3 and 7 paint nothing
+                if ink and size and g["Tr"] not in (3, 7) and (text_only or not (g["f"] and g["Tr"] in (0, 4))):  # 3 and 7 paint nothing
                     m, low, high = mul(tm, g["m"]), font.low * size + g["Ts"], font.high * size + g["Ts"]
                     yield box([at(m, *c) for c in ((min(ink), low), (max(ink), low), (min(ink), high), (max(ink), high))])
                 tm = mul((1, 0, 0, 1, x, 0), tm)
@@ -483,19 +527,27 @@ def printed(pdf, content, resources, ctm, clip, text_only, depth=0):
 
 
 def near_edges(pdf, page, content, number, pages, bleed):
-    """Return [(space, side)] in inches from the edge of the page, for each side where print comes closer than KDP allows."""
+    """Return ([(space, side)], gap): each side where print comes closer than KDP allows, in inches from the edge of the page,
+    and what stopped the measuring before the end of the page, if anything."""
     if pdf.get(page.get("Rotate", 0)) % 360:
-        raise Unmeasured("a rotated page")
+        return [], "a rotated page"
     x0, y0, x1, y1 = [float(pdf.get(v)) for v in pdf.get(page["MediaBox"])]
-    boxes = [b for b in printed(pdf, content, page.get("Resources"), (1, 0, 0, 1, 0, 0), (x0, y0, x1, y1), bleed) if b]
+    boxes, gap = [], None
+    try:
+        for b in printed(pdf, content, page.get("Resources"), (1, 0, 0, 1, 0, 0), (x0, y0, x1, y1), bleed):
+            boxes += [b] if b else []
+    except Unmeasured as e:
+        gap = str(e)
+    except (PdfError, ValueError, KeyError, TypeError, AttributeError, IndexError, ArithmeticError, RecursionError, zlib.error):
+        gap = "drawing commands it could not follow"
     if not boxes:
-        return []
+        return [], gap
     left, bottom, right, top = min(b[0] for b in boxes) - x0, min(b[1] for b in boxes) - y0, x1 - max(b[2] for b in boxes), y1 - max(b[3] for b in boxes)
     inside, outside = (left, right) if number % 2 else (right, left)  # page 1 is a right-hand page, bound on its left
     gutter = next((g for limit, g in GUTTER if pages <= limit), GUTTER[-1][1])
     least = OUTSIDE_BLEED if bleed else OUTSIDE
     sides = ((inside, "inside", gutter), (outside, "outside", least), (top, "top", least), (bottom, "bottom", least))
-    return [(space / 72, side) for space, side, limit in sides if space / 72 < limit - .01]
+    return [(space / 72, side) for space, side, limit in sides if space / 72 < limit - .01], gap
 
 
 def check(data, trim=(8.5, 11.0), min_dpi=300, bleed=False):
@@ -527,11 +579,11 @@ def check(data, trim=(8.5, 11.0), min_dpi=300, bleed=False):
         poor = [m for m in images if m[0] < min_dpi - .5]
         if poor:
             low[i] = poor
-        try:
-            if near := near_edges(pdf, p, content, i, n, bleed):
-                close[i] = near
-        except (Unmeasured, PdfError, ValueError, KeyError, TypeError, AttributeError, IndexError, zlib.error) as e:
-            unmeasured[i] = str(e) if isinstance(e, Unmeasured) else "drawing commands it could not follow"
+        near, gap = near_edges(pdf, p, content, i, n, bleed)
+        if near:
+            close[i] = near
+        if gap:
+            unmeasured[i] = gap
     if wrong:
         add("fail", "trim-size", f"{len(wrong)} page(s) are not {trim[0]} x {trim[1]} in", wrong)
     if bad_fonts:
@@ -548,7 +600,7 @@ def check(data, trim=(8.5, 11.0), min_dpi=300, bleed=False):
         add("warn", "margins", f"{'text' if bleed else 'print'} is too close to an edge on {len(close)} page(s); a {n}-page book needs {gutter} in inside and "
             f"{OUTSIDE_BLEED if bleed else OUTSIDE} in on the other sides; closest {space:.2f} in from the {side} edge on page {page}", close)
     if unmeasured:
-        add("note", "margins", f"check the margins of {len(unmeasured)} page(s) by eye; the script cannot measure: {', '.join(sorted(set(unmeasured.values())))}", unmeasured)
+        add("note", "margins", f"check the margins of {len(unmeasured)} page(s) by eye; the script cannot fully measure: {', '.join(sorted(set(unmeasured.values())))}", unmeasured)
     runs, run = [], []
     for i in range(1, n + 2):
         if i in blank:

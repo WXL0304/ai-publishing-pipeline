@@ -63,10 +63,29 @@ class Book(unittest.TestCase):
                 ("q 200 200 99 99 re W n Q 0 0 612 792 re f", near),     # the cut ends with Q
                 ("2 0 0 2 0 0 cm 20 100 50 50 re f", far),               # scaled away from the edge
                 (".5 0 0 .5 0 0 cm 40 400 50 50 re f", near),            # scaled towards it
+                ("0 0 m 100 100 m 200 100 l S", far),                    # a move draws nothing
+                ("-50 300 50 50 re f", far),                             # beside the page, not on it
                 ("20 w 30 300 m 30 400 l S", near),                      # half the line width
                 ("100 300 m 0 350 0 400 100 450 c S", near),             # a curve that bends 25 pt from the edge
                 ("100 300 m 20 350 20 400 100 450 c S", far)):           # its control points alone do not count
             self.assertEqual(margins([ops] + [""] * 23), expected, ops)
+
+    def test_pointed_corners_and_square_ends_count(self):
+        near, far = [("warn", [1])], []
+        for ops, expected in (
+                ("4 w 30 300 m 200 320 l 200 280 l s", near),            # the tip reaches about 13 pt from the edge
+                ("4 w 1 j 30 300 m 200 320 l 200 280 l s", far),         # round corners stay at 28 pt
+                ("4 w 2 M 30 300 m 200 320 l 200 280 l s", far),         # the miter limit cuts the tip
+                ("20 w 100 300 m 45 310 l 100 320 l S", near),
+                ("20 w 2 J 38 300 m 138 400 l S", near),                 # a square end on a slanted line
+                ("20 w 38 300 m 138 400 l S", far)):
+            self.assertEqual(margins([ops] + [""] * 23), expected, ops)
+
+    def test_a_form_starts_with_the_state_of_the_page(self):
+        for page, form, expected in (("40 w /X Do", "40 300 m 40 400 l S", [1]), ("1 g /X Do", "0 0 612 792 re f", []), ("/X Do", "0 0 612 792 re f", [1])):
+            data = b.make_pdf([page] + [""] * 23).replace(b"/Resources<<>>", b"/Resources<</XObject<</X 99 0 R>>>>")
+            data = data.replace(b"xref", f"99 0 obj\n<</Type/XObject/Subtype/Form/BBox[0 0 612 792]/Length {len(form)}>>\nstream\n{form}\nendstream\nendobj\nxref".encode(), 1)
+            self.assertEqual([f["pages"] for f in k.check(data)["findings"] if f["rule"] == "margins"], [expected] if expected else [], page + form)
 
     def test_text_is_measured_and_spaces_are_not(self):
         for text, expected in (("(AAAA)", []), ("(AAAAA)", [1]), ("(AAAA    )", []), (r"(AAA\101A)", [1]), ("<41 41 41 41 41>", [1]), ("[(AAAA) -900 (A)] ", [1])):
@@ -79,7 +98,14 @@ class Book(unittest.TestCase):
         self.assertEqual(margins([text] + [""] * 23, FONT, bleed=True), [("warn", [1])])  # 0.31 in: enough without bleed, not with it
         self.assertEqual(margins([text] + [""] * 23, FONT), [])
 
+    def test_strange_files_do_not_stop_the_check(self):
+        self.assertEqual(margins(["1" + "0" * 400 + " 0 0 1.5 0 0 cm 300 300 9 9 re S"] + [""] * 23), [("note", [1])])
+        wide = "/Font<</F<</Type/Font/Subtype/Type0/Encoding/Identity-H/DescendantFonts[<</W[0 4000000000 500]>>]>>>>"
+        self.assertEqual(margins(["BT /F 20 Tf 300 300 Td <0041> Tj ET"] + [""] * 23, wide), [])
+
     def test_what_cannot_be_measured_is_said(self):
+        found = margins(["0 300 50 50 re f BI /W 1 /H 1 /BPC 8 /CS /G ID x EI"] + [""] * 23)
+        self.assertEqual(found, [("warn", [1]), ("note", [1])])  # what was found before the gap is kept
         self.assertEqual(margins(["BT /F 20 Tf 300 300 Td (A) Tj ET"] + [""] * 23), [("note", [1])])  # the font is missing
         self.assertEqual(margins(["BI /W 1 /H 1 /BPC 8 /CS /G ID x EI"] + [""] * 23), [("note", [1])])
 
