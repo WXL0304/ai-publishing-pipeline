@@ -51,15 +51,15 @@ KDP wants 0.375 to 0.875 in on the bound side, more as the book gets thicker, an
           ...
 ```
 
-It prints up to 20 sides like that; `--json` has every page and side, with the distance and what is needed. The result is a warning, not a failure, because this is a measurement of the drawing commands and not of the printed page:
+It names every page and prints up to 20 sides like that; `--json` has every page and side, with the distance and what is needed. The result is a warning, not a failure, because this is a measurement of the drawing commands and not of the printed page:
 
 | How sure | What | What you see |
 |---|---|---|
-| Measured closely | Shapes, lines, letters of TrueType fonts (by their outlines), pictures as a whole | A warning with page, side and distance |
-| Estimated | Letters of other fonts, by their width and usual height; slanted ones get some extra room, but an accent on a capital is left out | The same warning |
+| Measured closely | Shapes, lines, letters of TrueType fonts (by their outlines), pictures as a whole. A slanted shape that is cut by a frame counts as the box around it | A warning with page, side and distance |
+| Estimated | Letters of other fonts, and single letters that the script cannot find in a TrueType font, by their width and usual height; slanted ones get some extra room, but an accent on a capital is left out | The same warning |
 | Too close to call | Anything less than 0.01 in under a limit | A note |
-| Not measured | Rotated pages, crop boxes, pages with their own unit, comments and form fields, fonts without widths, print cut to a shape other than an upright rectangle near an edge | A note that names the page, for a person to look at |
-| Counted although you may not see it | The white border of a picture, print covered by something else. A book of full-page pictures gets a warning on every page | A warning |
+| Not measured | Rotated pages, pages with a crop box or their own unit of length (these get no distances at all), comments and form fields, fonts without widths, print cut to a shape other than an upright rectangle near an edge | A note that names the page, for a person to look at |
+| Counted although you may not see it | The white border of a picture, print covered by something else, print behind a soft mask. A book of full-page pictures gets a warning on every page | A warning |
 
 White or fully transparent print is left out. For a book with art that runs off the page, pass the page size with bleed and add `--bleed`, such as `--trim 8.625x11.25 --bleed`. Then text is checked against 0.375 in on the outer sides. The script cannot tell whether art has letters or numbers in it, as this program draws its own, so it names every page with art near an edge for you to look at. KDP does not say where the 0.375 in is measured from; the script measures from the edge of the larger page.
 

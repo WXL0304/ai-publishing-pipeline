@@ -3,7 +3,7 @@
 Usage: python check_interior.py interior.pdf [--trim 8.5x11] [--min-dpi 300] [--bleed] [--json]
 Exit code: 0 no failures, 1 at least one failure, 2 the file could not be read.
 
-Limits come from KDP help pages read on 2026-12-15 (see SKILL.md); the margin limits come from a copy saved on
+Limits come from KDP help pages read on 2026-12-15 (see README.md); the margin limits come from a copy saved on
 2026-10-27 of https://kdp.amazon.com/en_US/help/topic/GVBQ3CMEQW3W2VL6. Check them again before upload.
 """
 import argparse
@@ -23,6 +23,9 @@ OUTSIDE, OUTSIDE_BLEED = .25, .375  # in, from the edge of the page; a bleed pag
 SHOWN = 20  # page sides printed for one finding; --json has all of them
 WS = b"\x00\t\n\x0c\r "
 DELIM = b"()<>[]{}/%"
+
+
+INTEGER, REAL = re.compile(rb"[+-]?\d+").fullmatch, re.compile(rb"[+-]?(\d+\.\d*|\.\d+)").fullmatch
 
 
 class PdfError(Exception):
@@ -102,10 +105,11 @@ class Lexer:
             return c
         tok = d[p:e]
         self.p = e
-        if re.fullmatch(rb"[+-]?\d+", tok):
-            return int(tok)
-        if re.fullmatch(rb"[+-]?(\d+\.\d*|\.\d+)", tok):
-            return float(tok)
+        if tok[0] in b"+-.0123456789":
+            if INTEGER(tok):
+                return int(tok)
+            if REAL(tok):
+                return float(tok)
         return tok
 
     def string(self):
@@ -138,7 +142,7 @@ class Pdf:
     def __init__(self, data):
         if not data.startswith(b"%PDF"):
             raise PdfError("not a PDF file")
-        self.objs, self.streams, self.fonts = {}, {}, {}
+        self.objs, self.streams, self.fonts, self.words = {}, {}, {}, {}
         pos = 0
         rx = re.compile(rb"(\d+)\s+\d+\s+obj\b")
         pending = []
@@ -201,6 +205,17 @@ class Pdf:
                 raise PdfError(f"unsupported filter {f}")
         return raw
 
+    def read(self, content):
+        """The words of a page or form, up to the first inline image. The two readers of a page share them."""
+        if content not in self.words:
+            lx, words = Lexer(content), []
+            while (tok := lx.next()) is not None:
+                words.append(tok)
+                if tok == b"BI":
+                    break
+            self.words[content] = words
+        return self.words[content]
+
     def font(self, ref):
         if ref is None:
             raise Unmeasured("a missing font")
@@ -243,11 +258,8 @@ def inspect(pdf, content, resources, ctm, fonts, images, depth=0):
     """Return True if anything is painted; collect fonts used and effective image resolution."""
     res = pdf.get(resources) or {}
     xobjects, fontmap = pdf.get(res.get("XObject")) or {}, pdf.get(res.get("Font")) or {}
-    lx, stack, args, painted = Lexer(content), [], [], False
-    while True:
-        tok = lx.next()
-        if tok is None:
-            return painted
+    stack, args, painted = [], [], False
+    for tok in pdf.read(content):
         if not isinstance(tok, bytes):
             args.append(tok)
             continue
@@ -276,6 +288,7 @@ def inspect(pdf, content, resources, ctm, fonts, images, depth=0):
             if tok == b"BI":  # inline image data is not parsed further
                 return True
         args = []
+    return painted
 
 
 def embedded(pdf, ref):
@@ -371,8 +384,12 @@ class Outlines:
                 return (found + delta) % 65536 if found else 0
         return 0
 
-    def simple(self, code, encoding):
-        """The number of the letter for a one-byte code, or None if that is not certain."""
+    def simple(self, code, encoding, names):
+        """The number of the letter for a one-byte code, or None if that is not certain. names: codes that stand for another letter."""
+        if code in names:
+            name = names[code]
+            letter = ord(name) if len(name) == 1 else int(name[3:], 16) if re.fullmatch("uni[0-9A-F]{4}", name) else 0
+            return self.glyph(self.maps[3, 1], letter) or None if letter and (3, 1) in self.maps else None
         codec = {"WinAnsiEncoding": "cp1252", "MacRomanEncoding": "mac_roman"}.get(encoding)
         if codec and (3, 1) in self.maps:
             return self.glyph(self.maps[3, 1], ord(bytes([code]).decode(codec, "replace"))) or None
@@ -398,7 +415,15 @@ class Font:
         self.two = f.get("Subtype") == "Type0"
         scale = (pdf.get(f.get("FontMatrix")) or [.001])[0]
         self.widths, self.spaces, self.boxes, self.outlines = {}, space_codes(pdf, f), {}, None
-        self.encoding = pdf.get(f.get("Encoding"))
+        self.encoding, self.names, n = pdf.get(f.get("Encoding")), {}, 0
+        if isinstance(self.encoding, dict):
+            for v in pdf.get(self.encoding.get("Differences")) or []:
+                if isinstance(v, str):
+                    self.names[n] = v
+                    n += 1
+                else:
+                    n = pdf.get(v)
+            self.encoding = pdf.get(self.encoding.get("BaseEncoding"))
         if self.two:
             if pdf.get(f.get("Encoding")) != "Identity-H":
                 raise Unmeasured("a font with an unusual encoding")
@@ -428,17 +453,25 @@ class Font:
         # Without outlines a letter is as wide as its step, and a slanted one is given some room on both sides.
         slanted = pdf.get(d.get("ItalicAngle", 0)) or re.search("italic|oblique", str(pdf.get(f.get("BaseFont"))), re.I)
         self.lean = .15 if slanted else 0
-        self.numbers = pdf.get(f.get("CIDToGIDMap")) if self.two else None
-        if isinstance(d.get("FontFile2"), Ref) and (not self.two or self.numbers in (None, "Identity")):
+        self.numbers = f.get("CIDToGIDMap") if self.two else None
+        if isinstance(d.get("FontFile2"), Ref):
             try:
+                self.numbers = pdf.decode(int(self.numbers)) if isinstance(self.numbers, Ref) and int(self.numbers) in pdf.streams else None
                 self.outlines = Outlines(pdf.decode(int(d["FontFile2"])))
             except (PdfError, KeyError, ArithmeticError, zlib.error):
                 pass  # a damaged font
+            # Where a letter is not found in the font, assume a tall one.
+            self.high = max(self.high, pdf.get(d.get("Ascent", 0)) * .001)
 
     def box(self, code):
         """The ink of one letter as (x0, y0, x1, y1), or () if it has none."""
         if code not in self.boxes:
-            glyph = None if not self.outlines else code if self.two else self.outlines.simple(code, self.encoding)
+            if not self.outlines:
+                glyph = None
+            elif self.two:
+                glyph = code if self.numbers is None else int.from_bytes(self.numbers[2 * code:2 * code + 2], "big")
+            else:
+                glyph = self.outlines.simple(code, self.encoding, self.names)
             found = self.outlines.box(glyph) if glyph is not None else None
             if found is None:
                 found = () if code in self.spaces else (-self.lean, self.low, self.widths.get(code, self.default) + self.lean, self.high)
@@ -516,9 +549,9 @@ def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
     # Graphics state: line width, join, cap and miter limit; white fill, white stroke, opacity of fills and strokes, color spaces, font, size; the text
     # settings Tc Tw Tz TL Ts Tr; matrix and clip box. A form starts with the state of the page that draws it.
     g = {"w": 1, "j": 0, "J": 0, "M": 10, "f": False, "s": False, "ca": 1, "CA": 1, "cs": "DeviceGray", "CS": "DeviceGray", "font": None, "size": 0,
-         "Tc": 0, "Tw": 0, "Tz": 100, "TL": 0, "Ts": 0, "Tr": 0, "shaped": False, **(state or {}), "m": ctm, "clip": clip}
+         "Tc": 0, "Tw": 0, "Tz": 100, "TL": 0, "Ts": 0, "Tr": 0, "shaped": False, "seen": {}, **(state or {}), "m": ctm, "clip": clip}
     # The path is a list of [segments, closed]; a segment is the 2 points of a line or the 4 of a curve, before the matrix.
-    lx, stack, args, path, now, clipping = Lexer(content), [], [], [], (0, 0), False
+    stack, args, path, now, clipping = [], [], [], (0, 0), False
     tm = line = (1, 0, 0, 1, 0, 0)
     cut = []
 
@@ -531,7 +564,20 @@ def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
 
     def found(kind, points):
         if b := box(points):
-            yield "cut" if g["shaped"] else kind, b
+            kind = "cut" if g["shaped"] else kind
+            a = g["seen"].get(kind, b)
+            g["seen"][kind] = min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])
+            yield kind, b
+
+    def inside():
+        """True if the path, with room for its line and its corners, lies within what was already found, so that measuring it changes nothing."""
+        seen, points = g["seen"].get("cut" if g["shaped"] else "art"), [p for sub, _ in path for seg in sub for p in seg]
+        if not seen or not points:
+            return False
+        xs, ys = zip(*points)
+        pad = abs(g["w"]) * max(abs(g["M"]), 2)
+        (x0, y0), (x1, y1) = (min(xs) - pad, min(ys) - pad), (max(xs) + pad, max(ys) + pad)
+        return all(seen[0] <= x <= seen[2] and seen[1] <= y <= seen[3] for x, y in (at(g["m"], *c) for c in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))))
 
     def upright():
         """True if the path is one rectangle with level sides on the page."""
@@ -565,11 +611,13 @@ def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
             for i, seg in enumerate(sub):
                 if len(seg) == 4:
                     yield from grow(curve(*(at(g["m"], *p) for p in seg)))
+                if g["J"] == 2 and len(sub) == 1 and len(set(seg)) == 1:  # a dot: a square end without a line
+                    yield from grow([at(g["m"], *seg[0])])
                 if g["j"] == 1 or g["J"] == 1:  # round joins, and round ends of an open line
                     ends = [p for p, end in ((seg[0], i == 0), (seg[-1], i == len(sub) - 1)) if (g["J"] if end and not closed else g["j"]) == 1]
                     yield from grow([at(g["m"], *p) for p in ends])
 
-    while (tok := lx.next()) is not None:
+    for tok in pdf.read(content):
         if not isinstance(tok, bytes):
             args.append(tok)
             continue
@@ -618,7 +666,7 @@ def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
             clipping = True
         elif tok in (b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"n"):
             stroke, fill = tok in b"S s B B* b b*".split() and not hidden("s"), tok in b"f F f* B B* b b*".split() and not hidden("f")
-            points = list(outline())
+            points = [] if not clipping and (not stroke and not fill or inside()) else list(outline())
             if points and (stroke or fill):
                 if stroke:
                     path[-1][1] |= tok in (b"s", b"b", b"b*")  # these close the last shape first
@@ -677,7 +725,10 @@ def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
                 fill, stroke = g["Tr"] in (0, 2, 4, 6) and not hidden("f"), g["Tr"] in (1, 2, 5, 6) and not hidden("s")
                 if ink and size:
                     (x0, y0), (x1, y1), m = map(min, zip(*ink)), map(max, zip(*ink)), mul(tm, g["m"])
-                    points = [at(m, *c) for c in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))]
+                    if m[0] and m[1]:  # on a slant, the corners of the whole line reach further than its letters
+                        points = [at(m, x, y) for a, b in zip(ink[::2], ink[1::2]) for x in (a[0], b[0]) for y in (a[1], b[1])]
+                    else:
+                        points = [at(m, *c) for c in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))]
                     if fill or stroke:
                         yield from found("text", grow(points) if stroke else points)
                     if g["Tr"] >= 4:
@@ -698,20 +749,19 @@ def too_close(boxes, page, limits, right_hand):
     left, bottom = min(b[0] for b in boxes) - x0, min(b[1] for b in boxes) - y0
     right, top = x1 - max(b[2] for b in boxes), y1 - max(b[3] for b in boxes)
     spaces = (left, right, top, bottom) if right_hand else (right, left, top, bottom)  # a right-hand page is bound on its left
-    return [(space / 72, side, limit) for space, side, limit in zip(spaces, ("inside", "outside", "top", "bottom"), limits) if space / 72 < limit - .001]
+    return [(space / 72, side, limit) for space, side, limit in zip(spaces, ("inside", "outside", "top", "bottom"), limits) if space / 72 < limit - 1e-6]
 
 
 def near_edges(pdf, page, content, number, pages, bleed):
     """Return ([(space, side, limit)], gaps): each side where print comes closer than KDP allows, in inches from the edge of the page,
     and why a person has to look at the page, if the script cannot tell."""
     media, crop = ([float(pdf.get(v)) for v in pdf.get(page[k])] if pdf.get(page.get(k)) not in (None, b"null") else None for k in ("MediaBox", "CropBox"))
-    if pdf.get(page.get("Rotate")) not in (None, b"null", 0, 360, -360):
-        return [], ["a rotated page"]
+    for special, name in ((pdf.get(page.get("Rotate")) not in (None, b"null", 0, 360, -360), "a rotated page"),
+                          (crop and any(abs(a - b) > .1 for a, b in zip(media, crop)), "a page with a crop box"),
+                          (pdf.get(page.get("UserUnit")) not in (None, b"null", 1), "a page with its own unit of length")):
+        if special:  # a distance would be wrong
+            return [], [name]
     gaps, found = [], {"text": [], "art": [], "cut": []}
-    if crop and any(abs(a - b) > .1 for a, b in zip(media, crop)):
-        gaps.append("a page with a crop box")
-    if pdf.get(page.get("UserUnit")) not in (None, b"null", 1):
-        gaps.append("a page with its own unit of length")
     try:
         for kind, b in printed(pdf, content, page.get("Resources"), (1, 0, 0, 1, 0, 0), tuple(media)):
             found[kind].append(b)
@@ -730,7 +780,7 @@ def near_edges(pdf, page, content, number, pages, bleed):
     return too_close(found["text"] + ([] if bleed else found["art"]), media, limits, number % 2), gaps
 
 
-def listed(pages, most=40):
+def listed(pages):
     """1, 2, 3, 5 as '1-3, 5'."""
     runs = []
     for p in pages:
@@ -738,8 +788,7 @@ def listed(pages, most=40):
             runs[-1][1] = p
         else:
             runs.append([p, p])
-    text = ", ".join(f"{a}-{b}" if b > a else str(a) for a, b in runs[:most])
-    return text + (f" and {sum(b - a + 1 for a, b in runs[most:])} more; --json lists them all" if len(runs) > most else "")
+    return ", ".join(f"{a}-{b}" if b > a else str(a) for a, b in runs)
 
 
 def check(data, trim=(8.5, 11.0), min_dpi=300, bleed=False):
@@ -763,6 +812,7 @@ def check(data, trim=(8.5, 11.0), min_dpi=300, bleed=False):
         parts = pdf.get(p.get("Contents")) if isinstance(pdf.get(p.get("Contents")), list) else [p.get("Contents")]
         content = b"\n".join(pdf.decode(int(r)) for r in parts if isinstance(r, Ref))
         fonts, images = [], []
+        pdf.words.clear()
         if not inspect(pdf, content, p.get("Resources"), (1, 0, 0, 1, 0, 0), fonts, images):
             blank.append(i)
         for f in fonts:

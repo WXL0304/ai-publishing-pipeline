@@ -83,6 +83,7 @@ class Book(unittest.TestCase):
                 ("20 w 2 J 38 300 m 138 400 l S", near),                 # a square end on a slanted line
                 ("20 w 38 300 m 138 400 l S", far),
                 ("20 w 28 300 m 500 300 l S", far),                      # an ordinary line ends where it is told to
+                ("20 w 2 J 30 300 m 30 300 l S", near),                  # a square dot
                 ("20 w 1 J 28 300 m 500 300 l S", near),                 # a round end reaches further
                 ("4 w 1 j /G gs 30 300 m 200 320 l 200 280 l s", near),  # settings that arrive through a dictionary
                 ("20 w 1 Tr BT /F 20 Tf 35 300 Td (A) Tj ET", near)):    # outlined letters
@@ -135,10 +136,10 @@ class Book(unittest.TestCase):
         self.assertEqual(found[0]["sides"][0], {"page": 1, "side": "inside", "distance": .069, "needed": .375})
         self.assertEqual(found[0]["sides"][2], {"page": 2, "side": "outside", "distance": .069, "needed": .25})
         self.assertEqual(k.listed([1, 2, 3, 5]), "1-3, 5")
-        self.assertIn("and 10 more", k.listed(range(1, 100, 2)))
+        self.assertEqual(k.listed(range(1, 200, 2)).count(","), 99)
 
     def test_a_hair_under_the_limit_is_a_note(self):
-        for inches, expected in ((.36, [("warn", [1])]), (.368, [("note", [1])]), (.375, [])):
+        for inches, expected in ((.36, [("warn", [1])]), (.368, [("note", [1])]), (.3745, [("note", [1])]), (.375, [])):
             self.assertEqual(margins([f"{inches * 72} 300 50 50 re f"] + [""] * 23), expected, inches)
 
     def test_art_cut_to_a_shape_is_a_note(self):
@@ -149,7 +150,7 @@ class Book(unittest.TestCase):
 
     def test_page_boxes_and_units_are_mentioned(self):
         for extra, expected in (("/CropBox[0 0 612 792]", []), ("/CropBox[36 36 576 756]", [("note", [1])]), ("/UserUnit 2", [("note", [1])]), ("/UserUnit 1", [])):
-            data = b.make_pdf(["300 300 9 9 re f"] + [""] * 23).replace(b"/Contents 4 0 R", f"{extra}/Contents 4 0 R".encode())
+            data = b.make_pdf(["15 300 9 9 re f" if expected else "300 300 9 9 re f"] + [""] * 23).replace(b"/Contents 4 0 R", f"{extra}/Contents 4 0 R".encode())
             self.assertEqual([(f["level"], f["pages"]) for f in k.check(data)["findings"] if f["rule"] == "margins"], expected, extra)
 
     def test_letters_are_measured_by_their_outlines(self):
@@ -167,8 +168,8 @@ class Book(unittest.TestCase):
         six, zero = struct.pack(">5H", 6, 12, 0, 65, 1) + b"\0\1", struct.pack(">3H", 0, 262, 0) + bytes(65) + b"\1" + bytes(190)
         for platform, table, encoding in (((3, 1), four, "WinAnsiEncoding"), ((1, 0), six, None), ((1, 0), zero, None), ((3, 0), four, None)):
             o = k.Outlines(font(struct.pack(">4HI", 0, 1, *platform, 12) + table))
-            self.assertEqual(o.simple(65, encoding), 1, (platform, encoding))
-            self.assertIsNone(o.simple(66, encoding))
+            self.assertEqual(o.simple(65, encoding, {}), 1, (platform, encoding))
+            self.assertIsNone(o.simple(66, encoding, {}))
             self.assertEqual([round(v, 3) for v in o.box(1)], [-.2, -.1, .9, .8])
             self.assertEqual((o.box(2), o.box(3)), ((), None))
         # On the page: the letter is 10 wide but is drawn from 4 before its start to 18 after it, and the page needs 18 free on the right.
@@ -180,10 +181,26 @@ class Book(unittest.TestCase):
             pdf_font = [(f["level"], f["pages"]) for f in k.check(data)["findings"] if f["rule"] == "margins"]
             self.assertEqual(pdf_font, expected, (x, text))
 
+        # The same letter through a table that says which code is which letter, and in a font with a list of changed codes.
+        file = font(struct.pack(">4HI", 0, 1, 3, 1, 12) + four).hex()
+        for resources, text in ((cid.replace("/DW 500", "/DW 500/CIDToGIDMap 97 0 R"), "0003"),
+                                ("/Font<</F<</Subtype/TrueType/FirstChar 65/Widths[500 500]/Encoding<</BaseEncoding/WinAnsiEncoding/Differences[66/A/uni0041/quotesingle]>>"
+                                 "/FontDescriptor<</FontFile2 98 0 R>>>>>>", ("41", "42", "43"))):
+            for code in [text] if isinstance(text, str) else text:
+                for x, expected in ((577, [("warn", [1])]), (575, [])):
+                    data = b.make_pdf([f"BT /F 20 Tf {x} 300 Td <{code}> Tj ET"] + [""] * 23).replace(b"/Resources<<>>", f"/Resources<<{resources}>>".encode())
+                    for n, hexed in ((98, file), (97, "0000000000000001")):
+                        data = data.replace(b"xref", f"{n} 0 obj\n<</Filter/ASCIIHexDecode/Length {len(hexed)}>>\nstream\n{hexed}\nendstream\nendobj\nxref".encode(), 1)
+                    self.assertEqual([(f["level"], f["pages"]) for f in k.check(data)["findings"] if f["rule"] == "margins"], expected, (code, x))
+
     def test_a_slanted_font_without_outlines_gets_some_room(self):
         slanted = FONT.replace("/CapHeight 700", "/CapHeight 700/ItalicAngle -12")
         for resources, expected in ((FONT, []), (slanted, [("warn", [1])])):
             self.assertEqual(margins(["BT /F 40 Tf 552 300 Td (A) Tj ET"] + [""] * 23, resources), expected)
+
+    def test_a_slanted_line_of_text_is_measured_by_its_letters(self):
+        # The lowest corner of the box around the whole line would be the start of the line; both ends stay clear of the edges.
+        self.assertEqual(margins(["BT /F 20 Tf .7 .7 -.7 .7 45 100 Tm (AAAA) Tj ET"] + [""] * 23, FONT), [])
 
     def test_strange_files_do_not_stop_the_check(self):
         self.assertEqual(margins(["1" + "0" * 400 + " 0 0 1.5 0 0 cm 300 300 9 9 re S"] + [""] * 23), [("note", [1])])
