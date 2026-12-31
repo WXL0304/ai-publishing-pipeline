@@ -1,9 +1,10 @@
 """Pre-upload checks for a paperback interior PDF (Python standard library only, read-only).
 
-Usage: python check_interior.py interior.pdf [--trim 8.5x11] [--min-dpi 300] [--json]
+Usage: python check_interior.py interior.pdf [--trim 8.5x11] [--min-dpi 300] [--bleed] [--json]
 Exit code: 0 no failures, 1 at least one failure, 2 the file could not be read.
 
-Limits come from KDP help pages read on 2026-12-15 (see SKILL.md). Check them again before upload.
+Limits come from KDP help pages read on 2026-12-15 (see SKILL.md); the margin limits come from a copy saved on
+2026-10-27 of https://kdp.amazon.com/en_US/help/topic/GVBQ3CMEQW3W2VL6. Check them again before upload.
 """
 import argparse
 import base64
@@ -15,6 +16,8 @@ import zlib
 PAGES = (24, 828)       # widest paperback range; ink, paper and trim can narrow it
 BLANK_INSIDE, BLANK_END = 4, 10
 SPINE_TEXT_MIN = 80  # KDP pages say 79 or 80; the stricter value is used
+GUTTER = ((150, .375), (300, .5), (500, .625), (700, .75), (828, .875))  # up to this many pages: inside margin, in
+OUTSIDE, OUTSIDE_BLEED = .25, .375  # in, from the edge of the page; a bleed page is 0.125 in larger on these sides
 WS = b"\x00\t\n\x0c\r "
 DELIM = b"()<>[]{}/%"
 
@@ -81,7 +84,7 @@ class Lexer:
         if c == b"<":
             e = d.index(b">", p)
             self.p = e + 1
-            return ("str", d[p + 1:e])
+            return ("hex", d[p + 1:e])
         if c == b"/":
             e = p + 1
             while e < len(d) and d[e] not in WS and d[e] not in DELIM:
@@ -132,7 +135,7 @@ class Pdf:
     def __init__(self, data):
         if not data.startswith(b"%PDF"):
             raise PdfError("not a PDF file")
-        self.objs, self.streams = {}, {}
+        self.objs, self.streams, self.fonts = {}, {}, {}
         pos = 0
         rx = re.compile(rb"(\d+)\s+\d+\s+obj\b")
         pending = []
@@ -193,6 +196,14 @@ class Pdf:
                 raise PdfError(f"unsupported filter {f}")
         return raw
 
+    def font(self, ref):
+        if ref is None:
+            raise Unmeasured("a missing font")
+        key = int(ref) if isinstance(ref, Ref) else id(ref)
+        if key not in self.fonts:
+            self.fonts[key] = Font(self, ref)
+        return self.fonts[key]
+
     def pages(self):
         root = self.get(self.trailer.get("Root"))
         if not isinstance(root, dict):
@@ -204,7 +215,7 @@ class Pdf:
                 raise PdfError("the page tree loops")
             seen.add(int(ref))
             node = self.get(ref)
-            inherited = {**inherited, **{k: node[k] for k in ("MediaBox", "Resources") if k in node}}
+            inherited = {**inherited, **{k: node[k] for k in ("MediaBox", "Resources", "Rotate") if k in node}}
             if node.get("Type") == "Pages" or "Kids" in node:
                 for kid in self.get(node["Kids"]):
                     walk(kid, inherited)
@@ -272,7 +283,222 @@ def embedded(pdf, ref):
     return any(k in d for k in ("FontFile", "FontFile2", "FontFile3"))
 
 
-def check(data, trim=(8.5, 11.0), min_dpi=300):
+class Unmeasured(Exception):
+    """The page uses something whose printed position this script does not work out."""
+
+
+def codes(token):
+    """The bytes of a PDF string token."""
+    kind, raw = token
+    if kind == "hex":
+        raw = re.sub(rb"\s", b"", raw)
+        return bytes.fromhex((raw + b"0" * (len(raw) % 2)).decode("ascii"))
+    plain = {b"n": b"\n", b"r": b"\r", b"t": b"\t", b"b": b"\b", b"f": b"\f", b"\n": b"", b"\r": b"", b"\r\n": b""}
+    return re.sub(rb"\\([0-7]{1,3}|\r\n|.)", lambda m: bytes([int(m[1], 8) & 255]) if m[1][:1].isdigit() and m[1][0] < 56
+                  else plain.get(m[1], m[1]), raw, flags=re.S)
+
+
+class Font:
+    """Advance widths, height and space codes of one font, in text space units."""
+
+    def __init__(self, pdf, ref):
+        f = pdf.get(ref)
+        self.two = f.get("Subtype") == "Type0"
+        scale = (pdf.get(f.get("FontMatrix")) or [.001])[0]
+        self.widths, self.spaces = {}, set() if self.two else {32}
+        if self.two:
+            if pdf.get(f.get("Encoding")) != "Identity-H":
+                raise Unmeasured("a font with an unusual encoding")
+            f, tounicode = pdf.get(pdf.get(f["DescendantFonts"])[0]), f.get("ToUnicode")
+            self.default, w, i = pdf.get(f.get("DW", 1000)) * scale, pdf.get(f.get("W")) or [], 0
+            while i < len(w):
+                first, second = pdf.get(w[i]), pdf.get(w[i + 1])
+                if isinstance(second, list):
+                    self.widths.update({first + n: pdf.get(v) * scale for n, v in enumerate(second)})
+                else:
+                    self.widths.update(dict.fromkeys(range(first, second + 1), pdf.get(w[i + 2]) * scale))
+                i += 2 if isinstance(second, list) else 3
+            cmap = pdf.decode(int(tounicode)) if isinstance(tounicode, Ref) else b""
+            for size, block in re.findall(rb"beginbf(char|range)(.*?)endbf", cmap, re.S):
+                hexes = re.findall(rb"<([0-9A-Fa-f]+)>", block)
+                step = 2 if size == b"char" else 3
+                self.spaces.update(int(hexes[n], 16) for n in range(0, len(hexes) - step + 1, step) if hexes[n + step - 1].lower() in (b"0020", b"00a0"))
+        else:
+            if not isinstance(pdf.get(f.get("Widths")), list):
+                raise Unmeasured("a font without widths")
+            self.widths = {pdf.get(f.get("FirstChar", 0)) + n: pdf.get(v) * scale for n, v in enumerate(pdf.get(f["Widths"]))}
+        d = pdf.get(f.get("FontDescriptor")) or {}
+        if not self.two:
+            self.default = pdf.get(d.get("MissingWidth", 0)) * scale
+        self.low = min(0, pdf.get(d.get("Descent", 0))) * .001
+        self.high = max(pdf.get(d.get("CapHeight", 0)), 700) * .001  # some programs write a cap height that is far too small
+        if f.get("Subtype") == "Type3":  # these fonts have their own scale, and the descriptor may not follow it
+            y = [pdf.get(v) * pdf.get(pdf.get(f["FontMatrix"])[3]) for v in pdf.get(f["FontBBox"])[1::2]]
+            self.low, self.high = min(y), max(y)
+            if self.low == self.high:
+                raise Unmeasured("a font without a height")
+
+    def split(self, raw):
+        return [raw[i] * 256 + raw[i + 1] for i in range(0, len(raw) - 1, 2)] if self.two else raw
+
+
+def at(m, x, y):
+    return x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]
+
+
+def curve(p0, p1, p2, p3):
+    """Points that bound a Bezier curve: its end and its turning points, not its control points."""
+    out = [p3]
+    for i in (0, 1):
+        a, b, c = p3[i] - 3 * p2[i] + 3 * p1[i] - p0[i], 2 * (p2[i] - 2 * p1[i] + p0[i]), p1[i] - p0[i]
+        root = max(b * b - 4 * a * c, 0) ** .5
+        for t in ([(-b + root) / (2 * a), (-b - root) / (2 * a)] if abs(a) > 1e-9 else [-c / b] if b else []):
+            if 0 < t < 1:
+                out.append(tuple((1 - t) ** 3 * p0[k] + 3 * t * (1 - t) ** 2 * p1[k] + 3 * t * t * (1 - t) * p2[k] + t ** 3 * p3[k] for k in (0, 1)))
+    return out
+
+
+def white(pdf, op, args, space):
+    """True if a fill or stroke color is plain white, which leaves no ink on the paper."""
+    if op in (b"sc", b"scn", b"SC", b"SCN"):
+        s = pdf.get(space)
+        if isinstance(s, list) and s and pdf.get(s[0]) == "ICCBased":
+            s = {1: "DeviceGray", 3: "DeviceRGB", 4: "DeviceCMYK"}.get(pdf.get(pdf.get(s[1]).get("N")))
+        if s not in ("DeviceGray", "DeviceRGB", "DeviceCMYK"):
+            return False
+    return bool(args) and all(not isinstance(a, str) and (a <= .005 if len(args) == 4 else a >= .995) for a in args)  # some programs write .99999
+
+
+def printed(pdf, content, resources, ctm, clip, text_only, depth=0):
+    """Yield the box (x0, y0, x1, y1) of everything painted on a page, cut to the clipping area."""
+    res = pdf.get(resources) or {}
+    table = {k: pdf.get(res.get(k)) or {} for k in ("XObject", "Font", "ExtGState", "ColorSpace")}
+    # Graphics state: matrix, clip box, line width, white fill, white stroke, color spaces, font, size, and the text settings Tc Tw Tz TL Ts Tr.
+    g = {"m": ctm, "clip": clip, "w": 1, "f": False, "s": False, "cs": "DeviceGray", "CS": "DeviceGray", "font": None, "size": 0,
+         "Tc": 0, "Tw": 0, "Tz": 100, "TL": 0, "Ts": 0, "Tr": 0}
+    lx, stack, args, path, now, start, clipping = Lexer(content), [], [], [], (0, 0), (0, 0), False
+    tm = line = (1, 0, 0, 1, 0, 0)
+
+    def box(points, pen=0):  # pen: half the line width
+        xs, ys = zip(*points)
+        c, m = g["clip"], g["m"]
+        dx, dy = pen * (m[0] ** 2 + m[2] ** 2) ** .5, pen * (m[1] ** 2 + m[3] ** 2) ** .5
+        b = max(min(xs) - dx, c[0]), max(min(ys) - dy, c[1]), min(max(xs) + dx, c[2]), min(max(ys) + dy, c[3])
+        return b if b[0] <= b[2] and b[1] <= b[3] else None
+
+    while (tok := lx.next()) is not None:
+        if not isinstance(tok, bytes):
+            args.append(tok)
+            continue
+        if tok == b"q":
+            stack.append(dict(g))
+        elif tok == b"Q" and stack:
+            g = stack.pop()
+        elif tok == b"cm":
+            g["m"] = mul(args[-6:], g["m"])
+        elif tok == b"w":
+            g["w"] = args[-1]
+        elif tok == b"gs":
+            g["w"] = pdf.get((pdf.get(table["ExtGState"].get(args[-1])) or {}).get("LW", g["w"]))
+        elif tok in (b"cs", b"CS"):
+            g[tok.decode()] = table["ColorSpace"].get(args[-1], args[-1])
+            g["f" if tok == b"cs" else "s"] = False
+        elif tok in (b"g", b"rg", b"k", b"sc", b"scn"):
+            g["f"] = white(pdf, tok, args, g["cs"])
+        elif tok in (b"G", b"RG", b"K", b"SC", b"SCN"):
+            g["s"] = white(pdf, tok, args, g["CS"])
+        elif tok in (b"m", b"l"):
+            now = at(g["m"], *args[-2:])
+            start = now if tok == b"m" else start
+            path.append(now)
+        elif tok in (b"c", b"v", b"y"):
+            p = [at(g["m"], args[i], args[i + 1]) for i in range(0, len(args) - 1, 2)]
+            p = [now, *p] if tok == b"c" else [now, now, *p] if tok == b"v" else [now, *p, p[-1]]
+            path += curve(*p)
+            now = p[-1]
+        elif tok == b"h":
+            now = start
+        elif tok == b"re":
+            x, y, w, h = args[-4:]
+            path += [at(g["m"], *c) for c in ((x, y), (x + w, y), (x, y + h), (x + w, y + h))]
+            now = start = path[-4]
+        elif tok in (b"W", b"W*"):
+            clipping = True
+        elif tok in (b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"n"):
+            stroke, fill = tok in b"S s B B* b b*".split() and not g["s"], tok in b"f F f* B B* b b*".split() and not g["f"]
+            if path and not text_only and (stroke or fill):
+                yield box(path, g["w"] / 2 if stroke else 0)
+            if clipping:
+                g["clip"] = (box(path) if path else None) or (0, 0, -1, -1)
+            path, clipping = [], False
+        elif tok == b"sh" and not text_only:
+            yield box([g["clip"][:2], g["clip"][2:]])
+        elif tok == b"BI":
+            raise Unmeasured("an inline image")
+        elif tok == b"Do" and args[-1] in table["XObject"]:
+            ref = table["XObject"][args[-1]]
+            x = pdf.get(ref)
+            if x.get("Subtype") == "Image" and not text_only:
+                yield box([at(g["m"], *c) for c in ((0, 0), (1, 0), (0, 1), (1, 1))])
+            elif x.get("Subtype") == "Form":
+                if depth >= 8:
+                    raise Unmeasured("deeply nested forms")
+                m = mul(pdf.get(x.get("Matrix")) or (1, 0, 0, 1, 0, 0), g["m"])
+                x0, y0, x1, y1 = [pdf.get(v) for v in pdf.get(x["BBox"])]
+                inner = box([at(m, *c) for c in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))])
+                if inner:
+                    yield from printed(pdf, pdf.decode(int(ref)), x.get("Resources", resources), m, inner, text_only, depth + 1)
+        elif tok == b"BT":
+            tm = line = (1, 0, 0, 1, 0, 0)
+        elif tok == b"Tf":
+            g["font"], g["size"] = table["Font"].get(args[-2]), args[-1]
+        elif tok in (b"Tc", b"Tw", b"Tz", b"TL", b"Ts", b"Tr"):
+            g[tok.decode()] = args[-1]
+        elif tok == b"Tm":
+            tm = line = tuple(args[-6:])
+        elif tok in (b"Td", b"TD"):
+            tm = line = mul((1, 0, 0, 1, *args[-2:]), line)
+            g["TL"] = -args[-1] if tok == b"TD" else g["TL"]
+        elif tok in (b"T*", b"'", b'"'):
+            tm = line = mul((1, 0, 0, 1, 0, -g["TL"]), line)
+            if tok == b'"':
+                g["Tw"], g["Tc"] = args[-3:-1]
+        if tok in (b"Tj", b"TJ", b"'", b'"'):
+            font, size, wide = pdf.font(g["font"]), g["size"], g["Tz"] / 100
+            for part in args[-1] if tok == b"TJ" else args[-1:]:
+                if not isinstance(part, tuple):
+                    tm = mul((1, 0, 0, 1, -part / 1000 * size * wide, 0), tm)
+                    continue
+                x, ink = 0, []
+                for c in font.split(codes(part)):
+                    w = font.widths.get(c, font.default) * size * wide
+                    if c not in font.spaces:
+                        ink += [x, x + w]
+                    x += w + (g["Tc"] + (g["Tw"] if c == 32 and not font.two else 0)) * wide
+                if ink and g["Tr"] not in (3, 7):  # 3 and 7 paint nothing
+                    m, low, high = mul(tm, g["m"]), font.low * size + g["Ts"], font.high * size + g["Ts"]
+                    yield box([at(m, *c) for c in ((min(ink), low), (max(ink), low), (min(ink), high), (max(ink), high))])
+                tm = mul((1, 0, 0, 1, x, 0), tm)
+        args = []
+
+
+def near_edges(pdf, page, content, number, pages, bleed):
+    """Return [(space, side)] in inches from the edge of the page, for each side where print comes closer than KDP allows."""
+    if pdf.get(page.get("Rotate", 0)) % 360:
+        raise Unmeasured("a rotated page")
+    x0, y0, x1, y1 = [float(pdf.get(v)) for v in pdf.get(page["MediaBox"])]
+    boxes = [b for b in printed(pdf, content, page.get("Resources"), (1, 0, 0, 1, 0, 0), (x0, y0, x1, y1), bleed) if b]
+    if not boxes:
+        return []
+    left, bottom, right, top = min(b[0] for b in boxes) - x0, min(b[1] for b in boxes) - y0, x1 - max(b[2] for b in boxes), y1 - max(b[3] for b in boxes)
+    inside, outside = (left, right) if number % 2 else (right, left)  # page 1 is a right-hand page, bound on its left
+    gutter = next((g for limit, g in GUTTER if pages <= limit), GUTTER[-1][1])
+    least = OUTSIDE_BLEED if bleed else OUTSIDE
+    sides = ((inside, "inside", gutter), (outside, "outside", least), (top, "top", least), (bottom, "bottom", least))
+    return [(space / 72, side) for space, side, limit in sides if space / 72 < limit - .01]
+
+
+def check(data, trim=(8.5, 11.0), min_dpi=300, bleed=False):
     pdf = Pdf(data)
     pages = pdf.pages()
     n = len(pages)
@@ -285,7 +511,7 @@ def check(data, trim=(8.5, 11.0), min_dpi=300):
         add("fail", "page-count", f"{n} pages; a paperback needs {PAGES[0]} to {PAGES[1]}")
     if n % 2:
         add("warn", "page-count", f"{n} pages is odd; the printer will add a blank page")
-    wrong, blank, bad_fonts, low = [], [], set(), {}
+    wrong, blank, bad_fonts, low, close, unmeasured = [], [], set(), {}, {}, {}
     for i, p in enumerate(pages, 1):
         x0, y0, x1, y1 = [float(pdf.get(v)) for v in pdf.get(p["MediaBox"])]
         if abs((x1 - x0) / 72 - trim[0]) > .01 or abs((y1 - y0) / 72 - trim[1]) > .01:
@@ -301,6 +527,11 @@ def check(data, trim=(8.5, 11.0), min_dpi=300):
         poor = [m for m in images if m[0] < min_dpi - .5]
         if poor:
             low[i] = poor
+        try:
+            if near := near_edges(pdf, p, content, i, n, bleed):
+                close[i] = near
+        except (Unmeasured, PdfError, ValueError, KeyError, TypeError, AttributeError, IndexError, zlib.error) as e:
+            unmeasured[i] = str(e) if isinstance(e, Unmeasured) else "drawing commands it could not follow"
     if wrong:
         add("fail", "trim-size", f"{len(wrong)} page(s) are not {trim[0]} x {trim[1]} in", wrong)
     if bad_fonts:
@@ -311,6 +542,13 @@ def check(data, trim=(8.5, 11.0), min_dpi=300):
         big = max(every, key=lambda m: m[1] * m[2])
         add("warn", "resolution", f"{len(every)} image(s) below {min_dpi} DPI on {len(low)} page(s); lowest {dpi:.0f} DPI at "
             f"{w:.1f} x {h:.1f} in, largest {big[1]:.1f} x {big[2]:.1f} in at {big[0]:.0f} DPI", low)
+    if close:
+        space, side, page = min((s, side, i) for i, v in close.items() for s, side in v)
+        gutter = next((g for limit, g in GUTTER if n <= limit), GUTTER[-1][1])
+        add("warn", "margins", f"{'text' if bleed else 'print'} is too close to an edge on {len(close)} page(s); a {n}-page book needs {gutter} in inside and "
+            f"{OUTSIDE_BLEED if bleed else OUTSIDE} in on the other sides; closest {space:.2f} in from the {side} edge on page {page}", close)
+    if unmeasured:
+        add("note", "margins", f"check the margins of {len(unmeasured)} page(s) by eye; the script cannot measure: {', '.join(sorted(set(unmeasured.values())))}", unmeasured)
     runs, run = [], []
     for i in range(1, n + 2):
         if i in blank:
@@ -332,6 +570,7 @@ def main(argv=None):
     ap.add_argument("pdf")
     ap.add_argument("--trim", default="8.5x11")
     ap.add_argument("--min-dpi", type=int, default=300)
+    ap.add_argument("--bleed", action="store_true", help="art runs off the page; --trim is then the page size with bleed, and only text is held to the margins")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     try:
@@ -339,7 +578,7 @@ def main(argv=None):
         if len(trim) != 2:
             raise ValueError("trim must look like 8.5x11")
         with open(a.pdf, "rb") as f:
-            r = check(f.read(), trim, a.min_dpi)
+            r = check(f.read(), trim, a.min_dpi, a.bleed)
     except (OSError, PdfError, ValueError, KeyError, TypeError, AttributeError, IndexError, zlib.error) as e:
         print(f"Could not check the file: {e}", file=sys.stderr)
         return 2

@@ -37,7 +37,19 @@ out/book.pdf: 8 puzzles, 146 shapes
 1. `examples/book.json` says how many of each shape a puzzle has.
 2. `build_book.py` places the shapes once. The puzzle, its checklist and its answer page are drawn from that one list.
 3. Puzzles go on right-hand pages with a blank back, so pens do not show through. Answers follow at the end.
-4. `check_interior.py` reads the finished PDF and checks page count, trim size, fonts, image resolution and blank pages. It comes from the [kdp-quality-control skill](https://github.com/WXL0304/ai-skills-hub/tree/main/skills/kdp-quality-control).
+4. `check_interior.py` reads the finished PDF and checks page count, trim size, margins, fonts, image resolution and blank pages. It started as a copy of the [kdp-quality-control skill](https://github.com/WXL0304/ai-skills-hub/tree/main/skills/kdp-quality-control); the margin check is only here so far.
+
+### Margins
+
+KDP wants 0.375 to 0.875 in on the bound side, more as the book gets thicker, and 0.25 in on the other three ([KDP Help](https://kdp.amazon.com/en_US/help/topic/GVBQ3CMEQW3W2VL6), copy saved on 27 October 2026). The checker works out where every shape, picture and line of text lands and names the pages that come closer. This is its answer when the frame of the sample puzzles is moved 0.36 in to the left:
+
+```
+  WARN  margins: print is too close to an edge on 16 page(s); a 26-page book needs 0.375 in inside and 0.25 in on the other sides; closest 0.13 in from the inside edge on page 3 (pages 3, 5, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 24, 25, 26)
+```
+
+It is a warning, not a failure, because positions are estimates: a line of text counts its full letter height, and a picture counts its white border. If a page uses something the script cannot measure, a note names the page to check by eye. For a book with art that runs off the page, pass the page size with bleed and add `--bleed`, such as `--trim 8.625x11.25 --bleed`. Then only text is checked, against 0.375 in on the outer sides.
+
+The idea of turning PDF drawing commands into boxes comes from [pdfplumber](https://github.com/jsvine/pdfplumber) and [pdfminer.six](https://github.com/pdfminer/pdfminer.six). No code was copied.
 
 ## Test results
 
