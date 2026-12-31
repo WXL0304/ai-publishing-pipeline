@@ -407,9 +407,9 @@ def printed(pdf, content, resources, ctm, clip, text_only, state=None, depth=0):
     """Yield the box (x0, y0, x1, y1) of everything painted on a page, cut to the clipping area."""
     res = pdf.get(resources) or {}
     table = {k: pdf.get(res.get(k)) or {} for k in ("XObject", "Font", "ExtGState", "ColorSpace")}
-    # Graphics state: line width, join, cap and miter limit; white fill, white stroke, color spaces, font, size; the text
+    # Graphics state: line width, join, cap and miter limit; white fill, white stroke, opacity of fills and strokes, color spaces, font, size; the text
     # settings Tc Tw Tz TL Ts Tr; matrix and clip box. A form starts with the state of the page that draws it.
-    g = {"w": 1, "j": 0, "J": 0, "M": 10, "f": False, "s": False, "cs": "DeviceGray", "CS": "DeviceGray", "font": None, "size": 0,
+    g = {"w": 1, "j": 0, "J": 0, "M": 10, "f": False, "s": False, "ca": 1, "CA": 1, "cs": "DeviceGray", "CS": "DeviceGray", "font": None, "size": 0,
          "Tc": 0, "Tw": 0, "Tz": 100, "TL": 0, "Ts": 0, "Tr": 0, **(state or {}), "m": ctm, "clip": clip}
     # The path is a list of [segments, closed]; a segment is the 2 points of a line or the 4 of a curve, before the matrix.
     lx, stack, args, path, now, clipping = Lexer(content), [], [], [], (0, 0), False
@@ -421,6 +421,10 @@ def printed(pdf, content, resources, ctm, clip, text_only, state=None, depth=0):
         b = max(min(xs), c[0]), max(min(ys), c[1]), min(max(xs), c[2]), min(max(ys), c[3])
         # A flat box counts when the line itself is flat, not when a shape only touches the clip box from outside.
         return b if all(b[i] < b[i + 2] or b[i] == b[i + 2] and max(v) == min(v) for i, v in ((0, xs), (1, ys))) else None
+
+    def hidden(kind):
+        """True if a fill or a stroke leaves nothing to see: white, or fully transparent."""
+        return g[kind] or not g["ca" if kind == "f" else "CA"]
 
     def grow(points):
         """The same points, each widened by half the line width on every side."""
@@ -460,6 +464,8 @@ def printed(pdf, content, resources, ctm, clip, text_only, state=None, depth=0):
             for key, v in (pdf.get(table["ExtGState"].get(args[-1])) or {}).items():
                 if key in ("LW", "LC", "LJ", "ML"):
                     g[{"LW": "w", "LC": "J", "LJ": "j", "ML": "M"}[key]] = pdf.get(v)
+                elif key in ("ca", "CA"):
+                    g[key] = pdf.get(v)
                 elif key == "Font":
                     g["font"], g["size"] = pdf.get(v)[0], pdf.get(pdf.get(v)[1])
         elif tok in (b"cs", b"CS"):
@@ -488,7 +494,7 @@ def printed(pdf, content, resources, ctm, clip, text_only, state=None, depth=0):
         elif tok in (b"W", b"W*"):
             clipping = True
         elif tok in (b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"n"):
-            stroke, fill = tok in b"S s B B* b b*".split() and not g["s"], tok in b"f F f* B B* b b*".split() and not g["f"]
+            stroke, fill = tok in b"S s B B* b b*".split() and not hidden("s"), tok in b"f F f* B B* b b*".split() and not hidden("f")
             points = list(outline())
             if points and not text_only and (stroke or fill):
                 if stroke:
@@ -497,14 +503,14 @@ def printed(pdf, content, resources, ctm, clip, text_only, state=None, depth=0):
             if clipping:
                 g["clip"] = (box(points) if points else None) or (0, 0, -1, -1)
             path, clipping = [], False
-        elif tok == b"sh" and not text_only:
+        elif tok == b"sh" and not text_only and g["ca"]:
             yield box([g["clip"][:2], g["clip"][2:]])
         elif tok == b"BI":
             raise Unmeasured("an inline image")
         elif tok == b"Do" and args[-1] in table["XObject"]:
             ref = table["XObject"][args[-1]]
             x = pdf.get(ref)
-            if x.get("Subtype") == "Image" and not text_only:
+            if x.get("Subtype") == "Image" and not text_only and g["ca"]:
                 yield box([at(g["m"], *c) for c in ((0, 0), (1, 0), (0, 1), (1, 1))])
             elif x.get("Subtype") == "Form":
                 if depth >= 8:
@@ -541,8 +547,8 @@ def printed(pdf, content, resources, ctm, clip, text_only, state=None, depth=0):
                     if c not in font.spaces:
                         ink += [x, x + w]
                     x += w + (g["Tc"] + (g["Tw"] if c == 32 and not font.two else 0)) * wide
-                fill, stroke = g["Tr"] in (0, 2, 4, 6), g["Tr"] in (1, 2, 5, 6)
-                if ink and size and (text_only and (fill or stroke) or fill and not g["f"] or stroke and not g["s"]):
+                fill, stroke = g["Tr"] in (0, 2, 4, 6) and g["ca"], g["Tr"] in (1, 2, 5, 6) and g["CA"]
+                if ink and size and (text_only and (fill or stroke) or fill and not hidden("f") or stroke and not hidden("s")):
                     m, low, high = mul(tm, g["m"]), font.low * size + g["Ts"], font.high * size + g["Ts"]
                     points = [at(m, *c) for c in ((min(ink), low), (max(ink), low), (min(ink), high), (max(ink), high))]
                     yield box(grow(points) if stroke else points)
@@ -565,6 +571,9 @@ def near_edges(pdf, page, content, number, pages, bleed):
     try:
         for b in printed(pdf, content, page.get("Resources"), (1, 0, 0, 1, 0, 0), (x0, y0, x1, y1), bleed):
             boxes += [b] if b else []
+        notes = [pdf.get(a) for a in pdf.get(page.get("Annots")) or []]
+        if any(isinstance(a, dict) and "AP" in a and pdf.get(a.get("Subtype")) not in ("Link", "Popup") for a in notes):
+            gap = "comments or form fields"
     except Unmeasured as e:
         gap = str(e)
     except (PdfError, ValueError, KeyError, TypeError, AttributeError, IndexError, ArithmeticError, RecursionError, zlib.error):

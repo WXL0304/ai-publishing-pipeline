@@ -85,6 +85,17 @@ class Book(unittest.TestCase):
                 ("20 w 1 Tr BT /F 20 Tf 35 300 Td (A) Tj ET", near)):    # outlined letters
             self.assertEqual(margins([ops] + [""] * 23, FONT + "/ExtGState<</G<</LJ 0/ML 40>>>>"), expected, ops)
 
+    def test_transparent_ink_does_not_count(self):
+        near, states = [("warn", [1])], FONT + "/ExtGState<</F<</ca 0>>/S<</CA 0>>/H<</ca .1>>>>"
+        for ops, expected in (("/F gs 0 300 50 50 re f", []), ("/H gs 0 300 50 50 re f", near), ("/S gs 0 300 50 50 re f", near), ("/S gs 0 300 50 50 re S", []),
+                              ("/F gs 0 300 50 50 re B", near), ("q /F gs Q 0 300 50 50 re f", near), ("/F gs BT /F 20 Tf 5 300 Td (A) Tj ET", [])):
+            self.assertEqual(margins([ops] + [""] * 23, states), expected, ops)
+
+    def test_a_comment_on_the_page_is_mentioned(self):
+        for kind, expected in (("Stamp/AP<<>>", [("note", [1])]), ("Link", [])):
+            data = b.make_pdf(["300 300 9 9 re f"] + [""] * 23).replace(b"/Contents 4 0 R", f"/Annots[<</Subtype/{kind}>>]/Contents 4 0 R".encode())
+            self.assertEqual([(f["level"], f["pages"]) for f in k.check(data)["findings"] if f["rule"] == "margins"], expected, kind)
+
     def test_a_form_starts_with_the_state_of_the_page(self):
         for page, form, expected in (("40 w /X Do", "40 300 m 40 400 l S", [1]), ("1 g /X Do", "0 0 612 792 re f", []), ("/X Do", "0 0 612 792 re f", [1])):
             data = b.make_pdf([page] + [""] * 23).replace(b"/Resources<<>>", b"/Resources<</XObject<</X 99 0 R>>>>")
