@@ -620,9 +620,11 @@ def corners(x0, y0, x1, y1):
 # A path is a list of [segments, closed]; a segment is the 2 points of a line or the 4 of a curve, before the matrix.
 
 def outline(path, m):
-    """Points of the page that bound a filled path."""
+    """Points of the page that bound a filled path. A line without a length has no inside."""
     out = []
     for segments, _ in path:
+        if len(segments) == 1 and len(set(segments[0])) == 1:
+            continue
         for seg in segments:
             p = [at(m, *c) for c in seg]
             out += p[0], p[-1]
@@ -643,7 +645,7 @@ def stroked(path, s):
                     (x, y), (dx, dy) = bezier(seg, t)
                     if d := math.hypot(dx, dy):
                         out += [at(m, x - dy / d * pen, y + dx / d * pen) for pen in (-half, half)]
-            if s.cap == 2 and len(segments) == 1 and len(set(seg)) == 1:  # a dot: a square end without a line
+            if s.cap and len(segments) == 1 and len(set(seg)) == 1:  # a dot: round or square ends without a line
                 out += s.grow([at(m, *seg[0])])
             if s.join == 1 or s.cap == 1:  # round joins, and round ends of an open line
                 ends = (seg[0], i == 0), (seg[-1], i == len(segments) - 1)
@@ -665,7 +667,7 @@ def upright(path, m):
 class Canvas:
     """Follows the drawing commands of a page and collects (kind, box) for everything that is painted, cut to the clipping area:
 
-    text   letters measured by their outlines        guess  letters measured by the usual height and width
+    text   letters measured by their outlines        guess  letters measured by the usual height and width, or on a slant by their corners
     art    shapes, lines and pictures                room   text with the room that slanted letters and pointed corners may take
     cut    print cut to a shape that is not an upright rectangle, so only part of its box may be visible
     white, white guess   white text, which shows only on top of art
@@ -674,8 +676,9 @@ class Canvas:
                 b"TL": "leading", b"Ts": "rise", b"Tr": "mode"}
     NAMED = {"LW": "width", "LC": "cap", "LJ": "join", "ML": "miter", "ca": "fill_opacity", "CA": "stroke_opacity"}
 
-    def __init__(self, pdf, resources, state, found=None, seen=None, depth=0):
+    def __init__(self, pdf, resources, state, found=None, seen=None, depth=0, quick=True):
         self.pdf, self.resources, self.state, self.depth = pdf, resources, state, depth
+        self.quick = quick  # shapes within what was already found are not measured closely: only the outermost print counts
         self.found = [] if found is None else found
         self.seen = {} if seen is None else seen  # the box around everything found so far, for each kind
         self.saved, self.path, self.now, self.clipping = [], [], (0, 0), False
@@ -746,7 +749,9 @@ class Canvas:
         self.now = p[-1]
 
     def close(self, op, args):
-        if self.path and self.path[-1][0]:
+        if self.path:
+            if not self.path[-1][0]:  # closed at once: a line without a length, which round or square ends turn into a dot
+                self.path[-1][0].append([self.now, self.now])
             self.path[-1][1], self.now = True, self.path[-1][0][0][0]
 
     def rectangle(self, op, args):
@@ -772,14 +777,15 @@ class Canvas:
     def paint(self, op, args):
         s = self.state
         stroke, fill = op in b"S s B B* b b*".split() and s.strokes(), op in b"f F f* B B* b b*".split() and s.fills()
-        known = self.known() if not self.clipping and (stroke or fill) else []
+        known = self.known() if self.quick and not self.clipping and (stroke or fill) else []
         points = outline(self.path, s.matrix) if self.clipping or not known and (stroke or fill) else []
         if known:
             self.add("art", known)
-        elif points and (stroke or fill):
-            if stroke:
+        elif stroke or fill:
+            if stroke and self.path:
                 self.path[-1][1] |= op in (b"s", b"b", b"b*")  # these close the last shape first
-            self.add("art", points + (stroked(self.path, s) if stroke else []))
+            if ink := points + (stroked(self.path, s) if stroke else []):
+                self.add("art", ink)
         if self.clipping and points:  # renderers ignore a cut without a path
             s.shaped = s.shaped or not upright(self.path, s.matrix)
             s.clip = s.cut(points) or NOWHERE
@@ -811,7 +817,7 @@ class Canvas:
                     return
                 inner.fill_opacity = inner.stroke_opacity = 1
             if clip:
-                Canvas(self.pdf, x.get("Resources", self.resources), inner, self.found, self.seen, self.depth + 1).draw(self.pdf.decode(int(ref)))
+                Canvas(self.pdf, x.get("Resources", self.resources), inner, self.found, self.seen, self.depth + 1, self.quick).draw(self.pdf.decode(int(ref)))
 
     def begin_text(self, op, args):
         self.text = self.line = (1, 0, 0, 1, 0, 0)
@@ -868,6 +874,8 @@ class Canvas:
             return [at(m, *c) for b in boxes for c in corners(*b)]
 
         letters = points(boxes)
+        # On a slant the corners of a box reach further than the letter in it.
+        guessed = guessed or not (m[1] == m[2] == 0 or m[0] == m[3] == 0)
         if fill or stroke:
             self.add("guess" if guessed else "text", s.grow(letters) if stroke else letters)
             tips = min(s.miter, 6) if stroke and s.join == 0 else 1  # sharper corners than this are rare in letters
@@ -914,7 +922,7 @@ def near_edges(pdf, page, content, number, pages, bleed):
                           (pdf.get(page.get("UserUnit")) not in (None, b"null", 1), "a page with its own unit of length")):
         if special:  # a distance would be wrong
             return [], [name]
-    canvas, gaps = Canvas(pdf, page.get("Resources"), State((1, 0, 0, 1, 0, 0), tuple(media))), []
+    canvas, gaps = Canvas(pdf, page.get("Resources"), State((1, 0, 0, 1, 0, 0), tuple(media)), quick=not bleed), []  # white text needs the whole art under it
     found = {"text": [], "guess": [], "art": [], "cut": [], "room": []}
     try:
         canvas.draw(content)
@@ -940,8 +948,9 @@ def near_edges(pdf, page, content, number, pages, bleed):
     sure = found["text"] + ([] if bleed else found["art"])
     near, known = (too_close(boxes, media, limits, number % 2) for boxes in (sure + found["guess"], sure))
     near = [(*n, n not in known) for n in near]  # the nearest print on this side was measured by usual letters
-    if {side for _, side, _ in too_close(found["room"], media, limits, number % 2)} - {n[1] for n in near}:
-        gaps.append("letters whose ends or corners may reach over a margin")
+    measured = {side: space for space, side, *_ in near}
+    if any(space < measured.get(side, limit) - 1e-6 for space, side, limit in too_close(found["room"], media, limits, number % 2)):
+        gaps.append("letters whose ends or corners may reach further over a margin than was measured")
     return near, gaps
 
 
@@ -1053,7 +1062,7 @@ def main(argv=None):
         for f in r["findings"]:
             print(f"  {f['level'].upper():5} {f['rule']}: {f['message']}" + (f" (pages {listed(f['pages'])})" if f["pages"] else ""))
             for d in f.get("sides", [])[:SHOWN]:
-                print(f"          page {d['page']}, {d['side']}: {d['distance']:.3f} in, needs {d['needed']}" + (" (estimated from the usual height and width of letters)" if d["estimated"] else ""))
+                print(f"          page {d['page']}, {d['side']}: {d['distance']:.3f} in, needs {d['needed']}" + (" (estimated)" if d["estimated"] else ""))
             if len(f.get("sides", [])) > SHOWN:
                 print(f"          ... and {len(f['sides']) - SHOWN} more; --json lists them all")
     return 0 if r["passed"] else 1

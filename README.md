@@ -56,8 +56,8 @@ It names every page and prints up to 20 sides like that; `--json` has every page
 | How sure | What | What you see |
 |---|---|---|
 | Measured closely | Shapes, lines, letters of TrueType fonts (by their outlines), pictures as a whole. A slanted shape that is cut by a frame counts as the box around it | A warning with page, side and distance |
-| Estimated | Letters of other fonts, and single letters that the script cannot find in a TrueType font, by their width and usual height, without the accent on a capital | The same warning, marked as estimated |
-| Too close to call | Anything less than 0.01 in under a limit; letters without outlines, whose ends can reach past their width (an f a little, a slanted or written letter more), and letters drawn with a line around them, that may reach over it | A note |
+| Estimated | Letters of other fonts, and single letters that the script cannot find in a TrueType font, by their width and usual height, without the accent on a capital. Also text on a slant, by the corners of the box around each letter, which can be a little too strict (up to about 0.07 in for 36-point letters) | The same warning, marked as estimated |
+| Too close to call | Anything less than 0.01 in under a limit; letters without outlines, whose ends can reach past their width (an f a little, a slanted or written letter more), and letters drawn with a line around them, that may reach over it, or further over it than was measured | A note |
 | Not measured | Rotated pages, pages with a crop box or their own unit of length (these get no distances at all), comments and form fields, fonts without widths or with unusual encodings, inline images, deeply nested forms, print cut to a shape other than an upright rectangle near an edge | A note that names the page, for a person to look at |
 | Counted although you may not see it | The white or transparent border of a picture, white from an indexed or Lab color space, print covered by something else, print behind a soft mask or on a hidden layer. A book of full-page pictures gets a warning on every page | A warning |
 

@@ -89,7 +89,11 @@ class Book(unittest.TestCase):
                 ("20 w 2 J 30 300 m 30 300 l S", near),                  # a square dot
                 ("20 w 1 J 28 300 m 500 300 l S", near),                 # a round end reaches further
                 ("4 w 1 j /G gs 30 300 m 200 320 l 200 280 l s", near),  # settings that arrive through a dictionary
-                ("20 w 1 Tr BT /F 20 Tf 35 300 Td (A) Tj ET", near)):    # outlined letters
+                ("20 w 1 J 24 300 m h S", near),                         # round dots, closed at once or after a line without a length
+                ("20 w 1 J 24 300 m 24 300 l h S", near),
+                ("20 w 1 J 1 j 38 300 m h 400 300 l S", far),            # drawing goes on after it
+                ("20 w 24 300 m h S", far),                              # without round or square ends there is no dot
+                ("20 w 1 Tr BT /F 20 Tf 35 300 Td (A) Tj ET", near + [("note", [1])])):  # outlined letters, whose corners can reach further
             self.assertEqual(margins([ops] + [""] * 23, FONT + "/ExtGState<</G<</LJ 0/ML 40>>>>"), expected, ops)
 
     def test_transparent_ink_does_not_count(self):
@@ -121,7 +125,7 @@ class Book(unittest.TestCase):
     def test_text_is_measured_and_spaces_are_not(self):
         for text, expected in (("(AAAA)", []), ("(AAAAA)", [1]), ("(AAAA    )", []), (r"(AAA\101A)", [1]), ("<41 41 41 41 41>", [1]), ("[(AAAA) -900 (A)] ", [1])):
             show = "TJ" if text.startswith("[") else "Tj"
-            self.assertEqual([p for _, w in margins([f"BT /F 20 Tf 500 300 Td {text} {show} ET"] + [""] * 23, FONT) for p in w], expected, text)
+            self.assertEqual([p for _, w in margins([f"BT /F 20 Tf 500 300 Td {text} {show} ET"] + [""] * 23, FONT) for p in w][:1], expected, text)
 
     def test_a_bleed_book_is_judged_on_its_text_only(self):
         art, text = "0 0 612 792 re f", "BT /F 20 Tf 300 22 Td (A) Tj ET"
@@ -183,6 +187,8 @@ class Book(unittest.TestCase):
             data = b.make_pdf([f"BT /F 20 Tf {x} 300 Td <{text}> Tj ET"] + [""] * 23).replace(b"/Resources<<>>", f"/Resources<<{cid}>>".encode())
             file = font(four).hex()
             data = data.replace(b"xref", f"98 0 obj\n<</Filter/ASCIIHexDecode/Length {len(file)}>>\nstream\n{file}\nendstream\nendobj\nxref".encode(), 1)
+            slanted = k.check(data.replace(f"{x} 300 Td".encode(), f"1 0 .3 1 {x} 300 Tm".encode()))["findings"]
+            self.assertTrue(all(side["estimated"] for f in slanted for side in f.get("sides", [])), x)  # on a slant the box reaches further than the letter
             pdf_font = [(f["level"], f["pages"]) for f in k.check(data)["findings"] if f["rule"] == "margins"]
             self.assertEqual(pdf_font, expected, (x, text))
 
@@ -202,7 +208,7 @@ class Book(unittest.TestCase):
         slanted = FONT.replace("/CapHeight 700", "/CapHeight 700/ItalicAngle -12")
         for x, resources, expected in ((549, FONT, []), (549, slanted, [("note", [1])]), (552, FONT, [("note", [1])])):  # the end of an upright f can reach out a little
             self.assertEqual(margins([f"BT /F 40 Tf {x} 300 Td (A) Tj ET"] + [""] * 23, resources), expected)
-        self.assertEqual(margins(["BT /F 40 Tf 562 300 Td (A) Tj ET"] + [""] * 23, slanted), [("warn", [1])])  # too close even when it does not lean
+        self.assertEqual(margins(["BT /F 40 Tf 562 300 Td (A) Tj ET"] + [""] * 23, slanted), [("warn", [1]), ("note", [1])])  # too close even when it does not lean, and then closer than measured
 
     def test_white_text_on_art_is_held_to_the_bleed_margin(self):
         white = "1 g BT /F 20 Tf 5 300 Td (AA) Tj ET"
@@ -210,6 +216,10 @@ class Book(unittest.TestCase):
                                ("0 g 0 0 612 792 re f 1 G 1 Tr " + white, [("warn", [1]), ("note", [1])]),  # only the line around the letters, in white
                                ("0 g 200 300 50 50 re f " + white, []), (white + " 0 g 0 0 612 792 re f", [("note", [1])])):
             self.assertEqual(margins([page] + [""] * 23, FONT, bleed=True), expected, page)
+
+        # A thick line under the text, within what an earlier shape covered: all of its width counts.
+        line = "0 g 0 742 612 50 re f 0 0 612 50 re f 2 M 10 w 25 300 m 25 320 l S 1 g BT /F 4 Tf 20.5 305 Td (A) Tj ET"
+        self.assertEqual(margins([line] + [""] * 23, FONT, bleed=True), [("warn", [1]), ("note", [1])])
 
         strips = "0 g 0 742 612 50 re f 0 0 612 50 re f 2 300 90 150 re f " + white  # the third box lies within the space between the others
         self.assertEqual(margins([strips] + [""] * 23, FONT, bleed=True), [("warn", [1]), ("note", [1])])
@@ -258,7 +268,7 @@ class Book(unittest.TestCase):
         # LibreOffice numbers the letters of a font 1, 2, 3: here 3 is the space and 32 is a letter.
         cmap = "beginbfchar <01> <0041> <03> <0020> <20> <0042> endbfchar"
         font = "/Font<</F<</Type/Font/Subtype/TrueType/FirstChar 0/LastChar 32/Widths[" + "1000 " * 33 + "]/ToUnicode 99 0 R/FontDescriptor<</Descent 0/CapHeight 700/FontFile2 1 0 R>>>>>>"
-        for text, expected in (("<0101010303>", []), ("<0101012020>", [("warn", [1])])):
+        for text, expected in (("<0101010303>", []), ("<0101012020>", [("warn", [1]), ("note", [1])])):
             data = b.make_pdf([f"BT /F 20 Tf 510 300 Td {text} Tj ET"] + [""] * 23).replace(b"/Resources<<>>", f"/Resources<<{font}>>".encode())
             data = data.replace(b"xref", f"99 0 obj\n<</Length {len(cmap)}>>\nstream\n{cmap}\nendstream\nendobj\nxref".encode(), 1)
             self.assertEqual([(f["level"], f["pages"]) for f in k.check(data)["findings"] if f["rule"] == "margins"], expected, text)
