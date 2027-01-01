@@ -8,6 +8,8 @@ Limits come from KDP help pages read on 2026-12-15 (see README.md); the margin l
 """
 import argparse
 import base64
+import copy
+import dataclasses
 import json
 import math
 import re
@@ -21,6 +23,7 @@ GUTTER = ((150, .375), (300, .5), (500, .625), (700, .75), (828, .875))  # up to
 CLOSE = .01  # in; this much under a limit is a note and not a warning, because positions are estimates
 OUTSIDE, OUTSIDE_BLEED = .25, .375  # in, from the edge of the page; a bleed page is 0.125 in larger on these sides
 STEPS = [(1 - math.cos(math.pi * k / 16)) / 2 for k in range(1, 16)]  # where the sides of a thick curve are measured
+NOWHERE = (0, 0, -1, -1)  # a clip box that leaves nothing
 SHOWN = 20  # page sides printed for one finding; --json has all of them
 WS = b"\x00\t\n\x0c\r "
 DELIM = b"()<>[]{}/%"
@@ -560,220 +563,325 @@ def white(pdf, op, args, space):
     return bool(args) and all(not isinstance(a, str) and (a <= .005 if len(args) == 4 else a >= .995) for a in args)  # some programs write .99999
 
 
-def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
-    """Yield (kind, box) for everything painted on a page: "text" or "art", and x0, y0, x1, y1 cut to the clipping area.
-    The kind is "cut" if the clipping area is not an upright rectangle, because then only part of the box may be visible. "guess" is text
-    measured by usual letters, "white" is white text, which shows only on top of art, and "room" is text with
-    the room that slanted letters, and the pointed corners of outlined ones, may take. "white guess" is both."""
-    res = pdf.get(resources) or {}
-    table = {k: pdf.get(res.get(k)) or {} for k in ("XObject", "Font", "ExtGState", "ColorSpace")}
-    # Graphics state: line width, join, cap and miter limit; white fill, white stroke, opacity of fills and strokes, color spaces, font, size; the text
-    # settings Tc Tw Tz TL Ts Tr; matrix and clip box. A form starts with the state of the page that draws it.
-    g = {"w": 1, "j": 0, "J": 0, "M": 10, "f": False, "s": False, "ca": 1, "CA": 1, "cs": "DeviceGray", "CS": "DeviceGray", "font": None, "size": 0,
-         "Tc": 0, "Tw": 0, "Tz": 100, "TL": 0, "Ts": 0, "Tr": 0, "shaped": False, "seen": {}, **(state or {}), "m": ctm, "clip": clip}
-    # The path is a list of [segments, closed]; a segment is the 2 points of a line or the 4 of a curve, before the matrix.
-    stack, args, path, now, clipping = [], [], [], (0, 0), False
-    tm = line = (1, 0, 0, 1, 0, 0)
-    cut = []
+@dataclasses.dataclass
+class State:
+    """What the drawing commands have set. A form starts with the state of the page that draws it."""
+    matrix: tuple
+    clip: tuple  # the box that print is cut to
+    shaped: bool = False  # the real cut is not an upright rectangle, so only part of a box may be visible
+    width: float = 1
+    join: int = 0
+    cap: int = 0
+    miter: float = 10
+    white_fill: bool = False
+    white_stroke: bool = False
+    fill_opacity: float = 1
+    stroke_opacity: float = 1
+    fill_space: object = "DeviceGray"
+    stroke_space: object = "DeviceGray"
+    font: object = None
+    size: float = 0
+    letter_gap: float = 0
+    word_gap: float = 0
+    stretch: float = 100
+    leading: float = 0
+    rise: float = 0
+    mode: int = 0  # 0 fill, 1 stroke, 2 both, 3 hidden, and 4 to 7 the same as a cut
 
-    def box(points):
+    def fills(self):
+        """True if a fill leaves something to see: it is not white and not fully transparent."""
+        return not self.white_fill and self.fill_opacity
+
+    def strokes(self):
+        return not self.white_stroke and self.stroke_opacity
+
+    def grow(self, points, reach=1):
+        """Points of the page, each widened by half the line width on every side, or by more for the tips of pointed corners."""
+        m, pen = self.matrix, self.width / 2 * reach
+        dx, dy = pen * math.hypot(m[0], m[2]), pen * math.hypot(m[1], m[3])
+        return [(x + i * dx, y + i * dy) for x, y in points for i in (-1, 1)]
+
+    def cut(self, points):
+        """The box around these points within the clip box, or None if nothing of it is left."""
         xs, ys = zip(*points)
-        c = g["clip"]
+        c = self.clip
         b = max(min(xs), c[0]), max(min(ys), c[1]), min(max(xs), c[2]), min(max(ys), c[3])
         # A flat box counts when the line itself is flat, not when a shape only touches the clip box from outside.
         return b if all(b[i] < b[i + 2] or b[i] == b[i + 2] and max(v) == min(v) for i, v in ((0, xs), (1, ys))) else None
 
-    def found(kind, points):
-        if b := box(points):
-            kind = "cut" if g["shaped"] and not kind.startswith("white") else kind
-            a = g["seen"].get(kind, b)
-            g["seen"][kind] = min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])
-            yield kind, b
 
-    def inside():
+def corners(x0, y0, x1, y1):
+    return (x0, y0), (x1, y0), (x0, y1), (x1, y1)
+
+
+# A path is a list of [segments, closed]; a segment is the 2 points of a line or the 4 of a curve, before the matrix.
+
+def outline(path, m):
+    """Points of the page that bound a filled path."""
+    out = []
+    for segments, _ in path:
+        for seg in segments:
+            p = [at(m, *c) for c in seg]
+            out += p[0], p[-1]
+            if len(p) == 4:
+                out += [bezier(p, t)[0] for t in turns(*p)]
+    return out
+
+
+def stroked(path, s):
+    """Points of the page that bound the line along a path."""
+    out, m, half = [], s.matrix, s.width / 2
+    for segments, closed in path:
+        out += [at(m, *p) for p in pointed(segments, closed, half, s.miter if s.join == 0 else 0, s.cap == 2)]
+        for i, seg in enumerate(segments):
+            if len(seg) == 4:
+                # Both sides of the line, where it turns and at steps between, closer near the ends: a thick line can reach out where its middle does not turn.
+                for t in turns(*(at(m, *p) for p in seg)) + STEPS:
+                    (x, y), (dx, dy) = bezier(seg, t)
+                    if d := math.hypot(dx, dy):
+                        out += [at(m, x - dy / d * pen, y + dx / d * pen) for pen in (-half, half)]
+            if s.cap == 2 and len(segments) == 1 and len(set(seg)) == 1:  # a dot: a square end without a line
+                out += s.grow([at(m, *seg[0])])
+            if s.join == 1 or s.cap == 1:  # round joins, and round ends of an open line
+                ends = (seg[0], i == 0), (seg[-1], i == len(segments) - 1)
+                out += s.grow([at(m, *p) for p, end in ends if (s.cap if end and not closed else s.join) == 1])
+    return out
+
+
+def upright(path, m):
+    """True if the path is one rectangle with level sides on the page."""
+    parts = [segments for segments, _ in path if segments]
+    if len(parts) != 1 or any(len(seg) != 2 for seg in parts[0]):
+        return False
+    p = [at(m, *seg[0]) for seg in parts[0]] + [at(m, *parts[0][-1][1])]
+    level = all(abs(a[0] - b[0]) < .01 or abs(a[1] - b[1]) < .01 for a, b in zip(p, p[1:] + p[:1]))
+    ends = [(min(v), max(v)) for v in zip(*p)]
+    return level and all(min(abs(v - e) for e in ends[i]) < .01 for q in p for i, v in enumerate(q))
+
+
+class Canvas:
+    """Follows the drawing commands of a page and collects (kind, box) for everything that is painted, cut to the clipping area:
+
+    text   letters measured by their outlines        guess  letters measured by the usual height and width
+    art    shapes, lines and pictures                room   text with the room that slanted letters and pointed corners may take
+    cut    print cut to a shape that is not an upright rectangle, so only part of its box may be visible
+    white, white guess   white text, which shows only on top of art
+    """
+    SETTINGS = {b"w": "width", b"j": "join", b"J": "cap", b"M": "miter", b"Tc": "letter_gap", b"Tw": "word_gap", b"Tz": "stretch",
+                b"TL": "leading", b"Ts": "rise", b"Tr": "mode"}
+    NAMED = {"LW": "width", "LC": "cap", "LJ": "join", "ML": "miter", "ca": "fill_opacity", "CA": "stroke_opacity"}
+
+    def __init__(self, pdf, resources, state, found=None, seen=None, depth=0):
+        self.pdf, self.resources, self.state, self.depth = pdf, resources, state, depth
+        self.found = [] if found is None else found
+        self.seen = {} if seen is None else seen  # the box around everything found so far, for each kind
+        self.saved, self.path, self.now, self.clipping = [], [], (0, 0), False
+        self.text = self.line = (1, 0, 0, 1, 0, 0)  # where the next letter goes, and where its line starts
+        self.letters_cut = []
+
+    def named(self, kind):
+        """The fonts, pictures and so on that the page gives a name."""
+        return self.pdf.get((self.pdf.get(self.resources) or {}).get(kind)) or {}
+
+    def add(self, kind, points):
+        if b := self.state.cut(points):
+            kind = "cut" if self.state.shaped and not kind.startswith("white") else kind
+            a = self.seen.get(kind, b)
+            self.seen[kind] = min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])
+            self.found.append((kind, b))
+
+    def draw(self, content):
+        args = []
+        for tok in self.pdf.read(content):
+            if not isinstance(tok, bytes):
+                args.append(tok)
+                continue
+            if tok in self.SETTINGS:
+                setattr(self.state, self.SETTINGS[tok], args[-1])
+            elif tok in self.COMMANDS:
+                self.COMMANDS[tok](self, tok, args)
+            args = []
+
+    def save(self, op, args):
+        self.saved.append(copy.copy(self.state))
+
+    def restore(self, op, args):
+        if self.saved:
+            self.state = self.saved.pop()
+
+    def move_page(self, op, args):
+        self.state.matrix = mul(args[-6:], self.state.matrix)
+
+    def settings(self, op, args):
+        for key, v in (self.pdf.get(self.named("ExtGState").get(args[-1])) or {}).items():
+            if key in self.NAMED:
+                setattr(self.state, self.NAMED[key], self.pdf.get(v))
+            elif key == "Font":
+                font, size = self.pdf.get(v)
+                self.state.font, self.state.size = font, self.pdf.get(size)
+
+    def color_space(self, op, args):
+        kind = "fill" if op == b"cs" else "stroke"
+        setattr(self.state, kind + "_space", self.named("ColorSpace").get(args[-1], args[-1]))
+        setattr(self.state, "white_" + kind, False)
+
+    def color(self, op, args):
+        kind = "fill" if op.islower() else "stroke"
+        setattr(self.state, "white_" + kind, white(self.pdf, op, args, getattr(self.state, kind + "_space")))
+        if op.lower() not in (b"sc", b"scn"):
+            setattr(self.state, kind + "_space", "DeviceGray")  # only its kind matters
+
+    def start(self, op, args):
+        self.now = tuple(args[-2:])
+        self.path.append([[], False])
+
+    def extend(self, op, args):
+        p, now = [tuple(args[i:i + 2]) for i in range(0, len(args) - 1, 2)], self.now
+        if self.path[-1][1]:  # drawing goes on from the start of a closed shape
+            self.path.append([[], False])
+        self.path[-1][0].append({b"l": [now, p[-1]], b"c": [now, *p], b"v": [now, now, *p], b"y": [now, *p, p[-1]]}[op])
+        self.now = p[-1]
+
+    def close(self, op, args):
+        if self.path and self.path[-1][0]:
+            self.path[-1][1], self.now = True, self.path[-1][0][0][0]
+
+    def rectangle(self, op, args):
+        x, y, w, h = args[-4:]
+        c = [(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)]
+        self.path.append([[c[i:i + 2] for i in range(4)], True])
+        self.now = c[0]
+
+    def clip(self, op, args):
+        self.clipping = True
+
+    def known(self):
         """The corners around the path if it lies, with room for its line, within what was already found: measuring it closely changes nothing."""
-        seen, points = g["seen"].get("cut" if g["shaped"] else "art"), [p for sub, _ in path for seg in sub for p in seg]
-        if not seen or not points:
+        s, seen = self.state, self.seen.get("cut" if self.state.shaped else "art")
+        points = [p for segments, _ in self.path for seg in segments for p in seg] if seen else []
+        if not points:
             return []
         xs, ys = zip(*points)
-        pad = abs(g["w"]) * max(abs(g["M"]), 2)
-        wide, tight = ([at(g["m"], x, y) for x in (min(xs) - p, max(xs) + p) for y in (min(ys) - p, max(ys) + p)] for p in (pad, 0))
-        return tight if all(seen[0] <= x <= seen[2] and seen[1] <= y <= seen[3] for x, y in wide) else []
+        pad, around = abs(s.width) * max(abs(s.miter), 2), (min(xs), min(ys), max(xs), max(ys))
+        wide = [at(s.matrix, *c) for c in corners(around[0] - pad, around[1] - pad, around[2] + pad, around[3] + pad)]
+        return [at(s.matrix, *c) for c in corners(*around)] if all(seen[0] <= x <= seen[2] and seen[1] <= y <= seen[3] for x, y in wide) else []
 
-    def upright():
-        """True if the path is one rectangle with level sides on the page."""
-        subs = [sub for sub, _ in path if sub]
-        if len(subs) != 1 or any(len(seg) != 2 for seg in subs[0]):
-            return False
-        p = [at(g["m"], *seg[0]) for seg in subs[0]] + [at(g["m"], *subs[0][-1][1])]
-        level = all(abs(a[0] - b[0]) < .01 or abs(a[1] - b[1]) < .01 for a, b in zip(p, p[1:] + p[:1]))
-        ends = [(min(v), max(v)) for v in zip(*p)]
-        return level and all(min(abs(v - e) for e in ends[i]) < .01 for q in p for i, v in enumerate(q))
+    def paint(self, op, args):
+        s = self.state
+        stroke, fill = op in b"S s B B* b b*".split() and s.strokes(), op in b"f F f* B B* b b*".split() and s.fills()
+        known = self.known() if not self.clipping and (stroke or fill) else []
+        points = outline(self.path, s.matrix) if self.clipping or not known and (stroke or fill) else []
+        if known:
+            self.add("art", known)
+        elif points and (stroke or fill):
+            if stroke:
+                self.path[-1][1] |= op in (b"s", b"b", b"b*")  # these close the last shape first
+            self.add("art", points + (stroked(self.path, s) if stroke else []))
+        if self.clipping and points:  # renderers ignore a cut without a path
+            s.shaped = s.shaped or not upright(self.path, s.matrix)
+            s.clip = s.cut(points) or NOWHERE
+        self.path, self.clipping = [], False
 
-    def hidden(kind):
-        """True if a fill or a stroke leaves nothing to see: white, or fully transparent."""
-        return g[kind] or not g["ca" if kind == "f" else "CA"]
+    def shade(self, op, args):
+        if self.state.fill_opacity:
+            self.add("art", [self.state.clip[:2], self.state.clip[2:]])
 
-    def grow(points, reach=1):
-        """The same points, each widened by half the line width on every side, or by more for the tips of pointed corners."""
-        m, pen = g["m"], g["w"] / 2 * reach
-        dx, dy = pen * math.hypot(m[0], m[2]), pen * math.hypot(m[1], m[3])
-        return [(x + i * dx, y + i * dy) for x, y in points for i in (-1, 1)]
+    def inline_image(self, op, args):
+        raise Unmeasured("an inline image")
 
-    def outline():
-        for sub, _ in path:
-            for seg in sub:
-                yield at(g["m"], *seg[0])
-                yield at(g["m"], *seg[-1])
-                if len(seg) == 4:
-                    p = [at(g["m"], *c) for c in seg]
-                    yield from (bezier(p, t)[0] for t in turns(*p))
+    def place(self, op, args):
+        """A picture, or a form: drawing commands kept apart from those of the page."""
+        ref = self.named("XObject").get(args[-1])
+        x, s = self.pdf.get(ref), self.state
+        if x is None:
+            return
+        if x.get("Subtype") == "Image" and s.fill_opacity and not (s.white_fill and self.pdf.get(x.get("ImageMask")) == b"true"):
+            self.add("art", [at(s.matrix, *c) for c in corners(0, 0, 1, 1)])
+        elif x.get("Subtype") == "Form":
+            if self.depth >= 8:
+                raise Unmeasured("deeply nested forms")
+            m = mul(self.pdf.get(x.get("Matrix")) or (1, 0, 0, 1, 0, 0), s.matrix)
+            clip = s.cut([at(m, *c) for c in corners(*(self.pdf.get(v) for v in self.pdf.get(x["BBox"])))])
+            inner = dataclasses.replace(s, matrix=m, clip=clip, shaped=s.shaped or not (m[1] == m[2] == 0 or m[0] == m[3] == 0))
+            if "Group" in x:  # a group is made on its own first, then drawn with the opacity of the page
+                if not s.fill_opacity:
+                    return
+                inner.fill_opacity = inner.stroke_opacity = 1
+            if clip:
+                Canvas(self.pdf, x.get("Resources", self.resources), inner, self.found, self.seen, self.depth + 1).draw(self.pdf.decode(int(ref)))
 
-    def stroked():
-        for sub, closed in path:
-            yield from (at(g["m"], *t) for t in pointed(sub, closed, g["w"] / 2, g["M"] if g["j"] == 0 else 0, g["J"] == 2))
-            for i, seg in enumerate(sub):
-                if len(seg) == 4:
-                    # Both sides of the line, where it turns and at steps between, closer near the ends: a thick line can reach out where its middle does not turn.
-                    for t in turns(*(at(g["m"], *p) for p in seg)) + STEPS:
-                        (x, y), (dx, dy) = bezier(seg, t)
-                        if d := math.hypot(dx, dy):
-                            yield from (at(g["m"], x - dy / d * pen, y + dx / d * pen) for pen in (-g["w"] / 2, g["w"] / 2))
-                if g["J"] == 2 and len(sub) == 1 and len(set(seg)) == 1:  # a dot: a square end without a line
-                    yield from grow([at(g["m"], *seg[0])])
-                if g["j"] == 1 or g["J"] == 1:  # round joins, and round ends of an open line
-                    ends = [p for p, end in ((seg[0], i == 0), (seg[-1], i == len(sub) - 1)) if (g["J"] if end and not closed else g["j"]) == 1]
-                    yield from grow([at(g["m"], *p) for p in ends])
+    def begin_text(self, op, args):
+        self.text = self.line = (1, 0, 0, 1, 0, 0)
+        self.letters_cut = []
 
-    for tok in pdf.read(content):
-        if not isinstance(tok, bytes):
-            args.append(tok)
-            continue
-        if tok == b"q":
-            stack.append(dict(g))
-        elif tok == b"Q" and stack:
-            g = stack.pop()
-        elif tok == b"cm":
-            g["m"] = mul(args[-6:], g["m"])
-        elif tok in (b"w", b"j", b"J", b"M"):
-            g[tok.decode()] = args[-1]
-        elif tok == b"gs":
-            for key, v in (pdf.get(table["ExtGState"].get(args[-1])) or {}).items():
-                if key in ("LW", "LC", "LJ", "ML"):
-                    g[{"LW": "w", "LC": "J", "LJ": "j", "ML": "M"}[key]] = pdf.get(v)
-                elif key in ("ca", "CA"):
-                    g[key] = pdf.get(v)
-                elif key == "Font":
-                    g["font"], g["size"] = pdf.get(v)[0], pdf.get(pdf.get(v)[1])
-        elif tok in (b"cs", b"CS"):
-            g[tok.decode()] = table["ColorSpace"].get(args[-1], args[-1])
-            g["f" if tok == b"cs" else "s"] = False
-        elif tok in (b"g", b"rg", b"k", b"sc", b"scn"):
-            g["f"] = white(pdf, tok, args, g["cs"])
-            g["cs"] = g["cs"] if tok in (b"sc", b"scn") else "DeviceGray"  # only its kind matters
-        elif tok in (b"G", b"RG", b"K", b"SC", b"SCN"):
-            g["s"] = white(pdf, tok, args, g["CS"])
-            g["CS"] = g["CS"] if tok in (b"SC", b"SCN") else "DeviceGray"
-        elif tok == b"m":
-            now = tuple(args[-2:])
-            path.append([[], False])
-        elif tok in (b"l", b"c", b"v", b"y"):
-            p = [tuple(args[i:i + 2]) for i in range(0, len(args) - 1, 2)]
-            if path[-1][1]:  # drawing goes on from the start of a closed shape
-                path.append([[], False])
-            path[-1][0].append([now, p[-1]] if tok == b"l" else [now, *p] if tok == b"c" else [now, now, *p] if tok == b"v" else [now, *p, p[-1]])
-            now = p[-1]
-        elif tok == b"h" and path and path[-1][0]:
-            path[-1][1], now = True, path[-1][0][0][0]
-        elif tok == b"re":
-            x, y, w, h = args[-4:]
-            c = [(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)]
-            path.append([[c[i:i + 2] for i in range(4)], True])
-            now = c[0]
-        elif tok in (b"W", b"W*"):
-            clipping = True
-        elif tok in (b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"n"):
-            stroke, fill = tok in b"S s B B* b b*".split() and not hidden("s"), tok in b"f F f* B B* b b*".split() and not hidden("f")
-            known = inside() if not clipping and (stroke or fill) else []
-            points = [] if known or not clipping and not stroke and not fill else list(outline())
-            if known:
-                yield from found("art", known)
-            elif points and (stroke or fill):
-                if stroke:
-                    path[-1][1] |= tok in (b"s", b"b", b"b*")  # these close the last shape first
-                yield from found("art", points + (list(stroked()) if stroke else []))
-            if clipping and points:  # renderers ignore a cut without a path
-                g["shaped"] = g["shaped"] or not upright()
-                g["clip"] = box(points) or (0, 0, -1, -1)
-            path, clipping = [], False
-        elif tok == b"sh" and g["ca"]:
-            yield from found("art", [g["clip"][:2], g["clip"][2:]])
-        elif tok == b"BI":
-            raise Unmeasured("an inline image")
-        elif tok == b"Do" and args[-1] in table["XObject"]:
-            ref = table["XObject"][args[-1]]
-            x = pdf.get(ref)
-            if x.get("Subtype") == "Image" and g["ca"] and not (g["f"] and pdf.get(x.get("ImageMask")) == b"true"):
-                yield from found("art", [at(g["m"], *c) for c in ((0, 0), (1, 0), (0, 1), (1, 1))])
-            elif x.get("Subtype") == "Form":
-                if depth >= 8:
-                    raise Unmeasured("deeply nested forms")
-                m = mul(pdf.get(x.get("Matrix")) or (1, 0, 0, 1, 0, 0), g["m"])
-                x0, y0, x1, y1 = [pdf.get(v) for v in pdf.get(x["BBox"])]
-                inner = box([at(m, *c) for c in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))])
-                group = {**g, "ca": 1, "CA": 1} if "Group" in x else g  # a group is made on its own first, then drawn with the opacity of the page
-                if inner and (group is g or g["ca"]):
-                    yield from printed(pdf, pdf.decode(int(ref)), x.get("Resources", resources), m, inner, {**group, "shaped": g["shaped"] or not (m[1] == m[2] == 0 or m[0] == m[3] == 0)}, depth + 1)
-        elif tok == b"BT":
-            tm = line = (1, 0, 0, 1, 0, 0)
-            cut = []
-        elif tok == b"ET" and cut:  # letters used as a clip
-            g["clip"], g["shaped"], cut = box(cut) or (0, 0, -1, -1), True, []
-        elif tok == b"Tf":
-            g["font"], g["size"] = table["Font"].get(args[-2]), args[-1]
-        elif tok in (b"Tc", b"Tw", b"Tz", b"TL", b"Ts", b"Tr"):
-            g[tok.decode()] = args[-1]
-        elif tok == b"Tm":
-            tm = line = tuple(args[-6:])
-        elif tok in (b"Td", b"TD"):
-            tm = line = mul((1, 0, 0, 1, *args[-2:]), line)
-            g["TL"] = -args[-1] if tok == b"TD" else g["TL"]
-        elif tok in (b"T*", b"'", b'"'):
-            tm = line = mul((1, 0, 0, 1, 0, -g["TL"]), line)
-            if tok == b'"':
-                g["Tw"], g["Tc"] = args[-3:-1]
-        if tok in (b"Tj", b"TJ", b"'", b'"'):
-            font, size, wide = pdf.font(g["font"]), g["size"], g["Tz"] / 100
-            for part in args[-1] if tok == b"TJ" else args[-1:]:
-                if not isinstance(part, tuple):
-                    tm = mul((1, 0, 0, 1, -part / 1000 * size * wide, 0), tm)
-                    continue
-                x, ink, room = 0, [], []
-                for c in font.split(codes(part)):
-                    if b := font.box(c):
-                        ink += [(x + b[0] * size * wide, b[1] * size + g["Ts"]), (x + b[2] * size * wide, b[3] * size + g["Ts"])]
-                        room.append(font.lean * size * wide if c in font.guessed else 0)
-                    x += (font.widths.get(c, font.default) * size + g["Tc"] + (g["Tw"] if c == 32 and not font.two else 0)) * wide
-                fill, stroke = g["Tr"] in (0, 2, 4, 6) and not hidden("f"), g["Tr"] in (1, 2, 5, 6) and not hidden("s")
-                m, guessed = mul(tm, g["m"]), not font.guessed.isdisjoint(font.split(codes(part)))
-                tips = min(g["M"], 6) if stroke and g["j"] == 0 else 1  # sharper corners than this are rare in letters
-                for kind in (("text", "room") if any(room) or tips > 1 else ("text",)) if ink and size else ():
-                    if kind == "room":
-                        ink = [(p[0] + (room[i // 2] if i % 2 else -room[i // 2]), p[1]) for i, p in enumerate(ink)]
-                    (x0, y0), (x1, y1) = map(min, zip(*ink)), map(max, zip(*ink))
-                    if m[0] and m[1]:  # on a slant, the corners of the whole line reach further than its letters
-                        points = [at(m, x, y) for a, b in zip(ink[::2], ink[1::2]) for x in (a[0], b[0]) for y in (a[1], b[1])]
-                    else:
-                        points = [at(m, *c) for c in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))]
-                    if fill or stroke:
-                        kind = "guess" if kind == "text" and guessed else kind
-                        yield from found(kind, grow(points, tips if kind == "room" else 1) if stroke else points)
-                    elif kind == "text" and g["Tr"] in (0, 2, 4, 6) and g["ca"]:
-                        yield from found("white guess" if guessed else "white", points)
-                    if g["Tr"] >= 4:
-                        cut += points
-                tm = mul((1, 0, 0, 1, x, 0), tm)
-        args = []
+    def end_text(self, op, args):
+        if self.letters_cut:  # letters used as a clip
+            self.state.clip, self.state.shaped, self.letters_cut = self.state.cut(self.letters_cut) or NOWHERE, True, []
+
+    def choose_font(self, op, args):
+        self.state.font, self.state.size = self.named("Font").get(args[-2]), args[-1]
+
+    def place_text(self, op, args):
+        self.text = self.line = tuple(args[-6:])
+
+    def move_line(self, op, args):
+        self.text = self.line = mul((1, 0, 0, 1, *args[-2:]), self.line)
+        if op == b"TD":
+            self.state.leading = -args[-1]
+
+    def next_line(self, op, args):
+        self.text = self.line = mul((1, 0, 0, 1, 0, -self.state.leading), self.line)
+        if op == b'"':
+            self.state.word_gap, self.state.letter_gap = args[-3:-1]
+        if op != b"T*":
+            self.show(op, args)
+
+    def show(self, op, args):
+        s, font = self.state, self.pdf.font(self.state.font)
+        wide = s.size * s.stretch / 100
+        for part in args[-1] if op == b"TJ" else args[-1:]:
+            if not isinstance(part, tuple):
+                self.text = mul((1, 0, 0, 1, -part / 1000 * wide, 0), self.text)
+                continue
+            x, boxes, room, guessed = 0, [], [], False
+            for c in font.split(codes(part)):
+                if b := font.box(c):
+                    boxes.append((x + b[0] * wide, b[1] * s.size + s.rise, x + b[2] * wide, b[3] * s.size + s.rise))
+                    room.append(font.lean * wide if c in font.guessed else 0)
+                guessed = guessed or c in font.guessed
+                x += font.widths.get(c, font.default) * wide + (s.letter_gap + (s.word_gap if c == 32 and not font.two else 0)) * s.stretch / 100
+            if boxes and s.size:
+                self.add_letters(boxes, room, guessed)
+            self.text = mul((1, 0, 0, 1, x, 0), self.text)
+
+    def add_letters(self, boxes, room, guessed):
+        s, m = self.state, mul(self.text, self.state.matrix)
+        fill, stroke = s.mode in (0, 2, 4, 6) and s.fills(), s.mode in (1, 2, 5, 6) and s.strokes()
+
+        def points(boxes):
+            if not (m[0] and m[1]):  # on a slant, the corners of the whole line reach further than its letters
+                x0, y0, x1, y1 = zip(*boxes)
+                boxes = [(min(x0), min(y0), max(x1), max(y1))]
+            return [at(m, *c) for b in boxes for c in corners(*b)]
+
+        letters = points(boxes)
+        if fill or stroke:
+            self.add("guess" if guessed else "text", s.grow(letters) if stroke else letters)
+            tips = min(s.miter, 6) if stroke and s.join == 0 else 1  # sharper corners than this are rare in letters
+            if any(room) or tips > 1:
+                wider = points([(x0 - r, y0, x1 + r, y1) for (x0, y0, x1, y1), r in zip(boxes, room)])
+                self.add("room", s.grow(wider, tips) if stroke else wider)
+        elif s.mode in (0, 2, 4, 6) and s.fill_opacity:
+            self.add("white guess" if guessed else "white", letters)
+        if s.mode >= 4:
+            self.letters_cut += letters
+
+    COMMANDS = {b"q": save, b"Q": restore, b"cm": move_page, b"gs": settings, b"m": start, b"h": close, b"re": rectangle, b"sh": shade,
+                b"BI": inline_image, b"Do": place, b"BT": begin_text, b"ET": end_text, b"Tf": choose_font, b"Tm": place_text,
+                **dict.fromkeys((b"cs", b"CS"), color_space), **dict.fromkeys((b"l", b"c", b"v", b"y"), extend),
+                **dict.fromkeys((b"g", b"rg", b"k", b"sc", b"scn", b"G", b"RG", b"K", b"SC", b"SCN"), color), **dict.fromkeys((b"W", b"W*"), clip),
+                **dict.fromkeys((b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"n"), paint), **dict.fromkeys((b"Td", b"TD"), move_line),
+                **dict.fromkeys((b"T*", b"'", b'"'), next_line), **dict.fromkeys((b"Tj", b"TJ"), show)}
 
 
 def gutter(pages):
@@ -803,15 +911,10 @@ def near_edges(pdf, page, content, number, pages, bleed):
                           (pdf.get(page.get("UserUnit")) not in (None, b"null", 1), "a page with its own unit of length")):
         if special:  # a distance would be wrong
             return [], [name]
-    gaps, found = [], {"text": [], "guess": [], "art": [], "cut": [], "room": []}
+    canvas, gaps = Canvas(pdf, page.get("Resources"), State((1, 0, 0, 1, 0, 0), tuple(media))), []
+    found = {"text": [], "guess": [], "art": [], "cut": [], "room": []}
     try:
-        for kind, b in printed(pdf, content, page.get("Resources"), (1, 0, 0, 1, 0, 0), tuple(media)):
-            if not kind.startswith("white"):
-                found[kind].append(b)
-            elif bleed:  # without bleed, the art under it is held to the margins too
-                for a in found["art"] + found["cut"]:  # what is under it so far
-                    if (x0 := max(a[0], b[0])) < (x1 := min(a[2], b[2])) and (y0 := max(a[1], b[1])) < (y1 := min(a[3], b[3])):
-                        found["guess" if kind == "white guess" else "text"].append((x0, y0, x1, y1))
+        canvas.draw(content)
         notes = [pdf.get(a) for a in pdf.get(page.get("Annots")) or []]
         if any(isinstance(a, dict) and "AP" in a and pdf.get(a.get("Subtype")) not in ("Link", "Popup") for a in notes):
             gaps.append("comments or form fields")
@@ -819,6 +922,13 @@ def near_edges(pdf, page, content, number, pages, bleed):
         gaps.append(str(e))
     except (PdfError, ValueError, KeyError, TypeError, AttributeError, IndexError, ArithmeticError, RecursionError, zlib.error):
         gaps.append("drawing commands it could not follow")
+    for kind, b in canvas.found:  # also what came before a gap
+        if not kind.startswith("white"):
+            found[kind].append(b)
+        elif bleed:  # without bleed, the art under it is held to the margins too
+            for a in found["art"] + found["cut"]:  # what is under it so far
+                if (x0 := max(a[0], b[0])) < (x1 := min(a[2], b[2])) and (y0 := max(a[1], b[1])) < (y1 := min(a[3], b[3])):
+                    found["guess" if kind == "white guess" else "text"].append((x0, y0, x1, y1))
     limits = (gutter(pages), *[OUTSIDE_BLEED if bleed else OUTSIDE] * 3)
     if too_close(found["cut"], media, limits, number % 2):
         gaps.append("print cut to a shape near an edge")
