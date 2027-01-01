@@ -317,28 +317,29 @@ def codes(token):
                   else plain.get(m[1], m[1]), raw, flags=re.S)
 
 
-def space_codes(pdf, f):
-    """The codes a font draws as an empty space. Some programs number the letters of a font 1, 2, 3, so 32 can be a letter."""
-    spaces, encoding, n = set() if f.get("Subtype") == "Type0" else {32}, pdf.get(f.get("Encoding")), 0
+def meanings(pdf, f):
+    """{code: the character it stands for}, as far as the font says. Some programs number the letters of a font 1, 2, 3, so 32 can be a letter."""
+    found, encoding, n = {} if f.get("Subtype") == "Type0" else {c: chr(c) for c in range(32, 127)}, pdf.get(f.get("Encoding")), 0
     for v in pdf.get(encoding.get("Differences")) or [] if isinstance(encoding, dict) else []:
         if isinstance(v, str):
-            (spaces.add if v in ("space", "nbspace", "uni0020", "uni00A0") else spaces.discard)(n)
+            found[n] = " " if v in ("space", "nbspace", "uni0020", "uni00A0") else v if len(v) == 1 else ""  # other names are not looked up
             n += 1
         else:
             n = pdf.get(v)
     tounicode = f.get("ToUnicode")
     cmap = pdf.decode(int(tounicode)) if isinstance(tounicode, Ref) else b""
+
+    def text(number):
+        return " " if number == 0xA0 else chr(number) if number < 0x10000 else ""
+
     for block in re.findall(rb"beginbfchar(.*?)endbfchar", cmap, re.S):
-        for c, u in re.findall(rb"<(\w+)>\s*<(\w+)>", block):
-            (spaces.add if u.lower() in (b"0020", b"00a0") else spaces.discard)(int(c, 16))
+        found.update((int(c, 16), text(int(u, 16))) for c, u in re.findall(rb"<(\w+)>\s*<(\w+)>", block))
     for block in re.findall(rb"beginbfrange(.*?)endbfrange", cmap, re.S):
         for lo, hi, to in re.findall(rb"<(\w+)>\s*<(\w+)>\s*(<\w+>|\[[^\]]*\])", block):
-            lo, hi, to = int(lo, 16), int(hi, 16), [int(u, 16) for u in re.findall(rb"<(\w+)>", to)] if to[:1] == b"[" else int(to[1:-1], 16)
-            spaces -= {c for c in spaces if lo <= c <= hi}
-            for u in (0x20, 0xA0):
-                k = u - to if type(to) is int else to.index(u) if u in to else -1
-                spaces.update([lo + k] if 0 <= k <= hi - lo else [])
-    return spaces
+            lo, to = int(lo, 16), [int(u, 16) for u in re.findall(rb"<(\w+)>", to)] if to[:1] == b"[" else int(to[1:-1], 16)
+            for k in range(min(int(hi, 16) - lo, 65535) + 1):
+                found[lo + k] = text(to + k) if type(to) is int else text(to[k]) if k < len(to) else ""
+    return found
 
 
 class Outlines:
@@ -410,14 +411,17 @@ class Outlines:
         return tuple(int.from_bytes(self.d[self.glyf + at + k:self.glyf + at + k + 2], "big", signed=True) * self.scale for k in (2, 4, 6, 8))
 
 
+LEVEL = frozenset("0123456789ABCDEFGHIKLMNOPRSTUVWXYZabcdehiklmnorstuvwxz.:!?'\"*+-=%&#")  # characters that stay on the line, in usual fonts
+
+
 class Font:
-    """Advance widths, height and space codes of one font, in text space units, and the box of each letter where the font tells."""
+    """Advance widths, height and characters of one font, in text space units, and the box of each letter where the font tells."""
 
     def __init__(self, pdf, ref):
         f = pdf.get(ref)
         self.two = f.get("Subtype") == "Type0"
         scale = (pdf.get(f.get("FontMatrix")) or [.001])[0]
-        self.widths, self.spaces, self.boxes, self.outlines, self.guessed = {}, space_codes(pdf, f), {}, None, set()
+        self.widths, self.meant, self.boxes, self.outlines, self.guessed = {}, meanings(pdf, f), {}, None, set()
         self.encoding, self.names, n = pdf.get(f.get("Encoding")), {}, 0
         if isinstance(self.encoding, dict):
             for v in pdf.get(self.encoding.get("Differences")) or []:
@@ -447,7 +451,9 @@ class Font:
         if not self.two:
             self.default = pdf.get(d.get("MissingWidth", 0)) * scale
         self.low = min(0, pdf.get(d.get("Descent", 0))) * .001
-        self.high = max(pdf.get(d.get("CapHeight", 0)), 760) * .001  # tall small letters such as l; some programs also write a cap height that is far too small
+        high, ascent = pdf.get(d.get("CapHeight", 0)), pdf.get(d.get("Ascent", 0))
+        # Some programs write a cap height that is far too small, or the height of a whole line. 760 is for tall small letters such as l.
+        self.high = max(high if high < ascent else min(high, 800), 760) * .001
         if f.get("Subtype") == "Type3":  # these fonts have their own scale, and the descriptor may not follow it
             y = [pdf.get(v) * pdf.get(pdf.get(f["FontMatrix"])[3]) for v in pdf.get(f["FontBBox"])[1::2]]
             self.low, self.high = min(y), max(y)
@@ -477,7 +483,9 @@ class Font:
                 glyph = self.outlines.simple(code, self.encoding, self.names)
             found = self.outlines.box(glyph) if glyph is not None else None
             if found is None:
-                found = () if code in self.spaces else (0, self.low, self.widths.get(code, self.default), self.high)
+                letter = self.meant.get(code)
+                low = max(self.low, -.03) if letter and letter in LEVEL else self.low
+                found = () if letter == " " else (0, low, self.widths.get(code, self.default), self.high)
                 self.guessed.add(code)
             self.boxes[code] = found
         return self.boxes[code]
@@ -554,8 +562,8 @@ def white(pdf, op, args, space):
 
 def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
     """Yield (kind, box) for everything painted on a page: "text" or "art", and x0, y0, x1, y1 cut to the clipping area.
-    The kind is "cut" if the clipping area is not an upright rectangle, because then only part of the box may be visible. "white" is
-    white text, which shows only on top of art, and "room" is text with the room that slanted letters may take."""
+    The kind is "cut" if the clipping area is not an upright rectangle, because then only part of the box may be visible. "guess" is text
+    measured by usual letters, "white" is white text, which shows only on top of art, and "room" is text with the room that slanted letters may take."""
     res = pdf.get(resources) or {}
     table = {k: pdf.get(res.get(k)) or {} for k in ("XObject", "Font", "ExtGState", "ColorSpace")}
     # Graphics state: line width, join, cap and miter limit; white fill, white stroke, opacity of fills and strokes, color spaces, font, size; the text
@@ -582,14 +590,14 @@ def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
             yield kind, b
 
     def inside():
-        """True if the path, with room for its line and its corners, lies within what was already found, so that measuring it changes nothing."""
+        """The corners around the path if it lies, with room for its line, within what was already found: measuring it closely changes nothing."""
         seen, points = g["seen"].get("cut" if g["shaped"] else "art"), [p for sub, _ in path for seg in sub for p in seg]
         if not seen or not points:
-            return False
+            return []
         xs, ys = zip(*points)
         pad = abs(g["w"]) * max(abs(g["M"]), 2)
-        (x0, y0), (x1, y1) = (min(xs) - pad, min(ys) - pad), (max(xs) + pad, max(ys) + pad)
-        return all(seen[0] <= x <= seen[2] and seen[1] <= y <= seen[3] for x, y in (at(g["m"], *c) for c in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))))
+        wide, tight = ([at(g["m"], x, y) for x in (min(xs) - p, max(xs) + p) for y in (min(ys) - p, max(ys) + p)] for p in (pad, 0))
+        return tight if all(seen[0] <= x <= seen[2] and seen[1] <= y <= seen[3] for x, y in wide) else []
 
     def upright():
         """True if the path is one rectangle with level sides on the page."""
@@ -685,8 +693,11 @@ def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
             clipping = True
         elif tok in (b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"n"):
             stroke, fill = tok in b"S s B B* b b*".split() and not hidden("s"), tok in b"f F f* B B* b b*".split() and not hidden("f")
-            points = [] if not clipping and (not stroke and not fill or inside()) else list(outline())
-            if points and (stroke or fill):
+            known = inside() if not clipping and (stroke or fill) else []
+            points = [] if known or not clipping and not stroke and not fill else list(outline())
+            if known:
+                yield from found("art", known)
+            elif points and (stroke or fill):
                 if stroke:
                     path[-1][1] |= tok in (b"s", b"b", b"b*")  # these close the last shape first
                 yield from found("art", points + (list(stroked()) if stroke else []))
@@ -743,7 +754,7 @@ def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
                         room.append(font.lean * size * wide if c in font.guessed else 0)
                     x += (font.widths.get(c, font.default) * size + g["Tc"] + (g["Tw"] if c == 32 and not font.two else 0)) * wide
                 fill, stroke = g["Tr"] in (0, 2, 4, 6) and not hidden("f"), g["Tr"] in (1, 2, 5, 6) and not hidden("s")
-                m = mul(tm, g["m"])
+                m, guessed = mul(tm, g["m"]), not font.guessed.isdisjoint(font.split(codes(part)))
                 for kind in (("text", "room") if any(room) else ("text",)) if ink and size else ():
                     if kind == "room":
                         ink = [(p[0] + (room[i // 2] if i % 2 else -room[i // 2]), p[1]) for i, p in enumerate(ink)]
@@ -753,6 +764,7 @@ def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
                     else:
                         points = [at(m, *c) for c in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))]
                     if fill or stroke:
+                        kind = "guess" if kind == "text" and guessed else kind
                         yield from found(kind, grow(points) if stroke else points)
                     elif kind == "text" and g["Tr"] in (0, 2, 4, 6) and g["ca"]:
                         yield from found("white", points)
@@ -778,7 +790,7 @@ def too_close(boxes, page, limits, right_hand):
 
 
 def near_edges(pdf, page, content, number, pages, bleed):
-    """Return ([(space, side, limit)], gaps): each side where print comes closer than KDP allows, in inches from the edge of the page,
+    """Return ([(space, side, limit, estimated)], gaps): each side where print comes closer than KDP allows, in inches from the edge of the page,
     and why a person has to look at the page, if the script cannot tell."""
     try:
         media, crop = ([float(pdf.get(v)) for v in pdf.get(page[k])] if pdf.get(page.get(k)) not in (None, b"null") else None for k in ("MediaBox", "CropBox"))
@@ -789,7 +801,7 @@ def near_edges(pdf, page, content, number, pages, bleed):
                           (pdf.get(page.get("UserUnit")) not in (None, b"null", 1), "a page with its own unit of length")):
         if special:  # a distance would be wrong
             return [], [name]
-    gaps, found = [], {"text": [], "art": [], "cut": [], "room": []}
+    gaps, found = [], {"text": [], "guess": [], "art": [], "cut": [], "room": []}
     try:
         for kind, b in printed(pdf, content, page.get("Resources"), (1, 0, 0, 1, 0, 0), tuple(media)):
             if kind != "white":
@@ -810,8 +822,10 @@ def near_edges(pdf, page, content, number, pages, bleed):
         gaps.append("print cut to a shape near an edge")
     if bleed and too_close(found["art"], media, limits, number % 2):
         gaps.append("art near an edge, which may have letters or numbers drawn in it")
-    near = too_close(found["text"] + ([] if bleed else found["art"]), media, limits, number % 2)
-    if {side for _, side, _ in too_close(found["room"], media, limits, number % 2)} - {side for _, side, _ in near}:
+    sure = found["text"] + ([] if bleed else found["art"])
+    near, known = (too_close(boxes, media, limits, number % 2) for boxes in (sure + found["guess"], sure))
+    near = [(*n, n not in known) for n in near]  # the nearest print on this side was measured by usual letters
+    if {side for _, side, _ in too_close(found["room"], media, limits, number % 2)} - {n[1] for n in near}:
         gaps.append("slanted letters that may lean over a margin")
     return near, gaps
 
@@ -859,7 +873,7 @@ def check(data, trim=(8.5, 11.0), min_dpi=300, bleed=False):
             low[i] = poor
         near, gaps = near_edges(pdf, p, content, i, n, bleed)
         if near:
-            (close if any(space < limit - CLOSE for space, _, limit in near) else barely)[i] = near
+            (close if any(space < limit - CLOSE for space, _, limit, _ in near) else barely)[i] = near
         if gaps:
             unmeasured[i] = gaps
     if wrong:
@@ -873,9 +887,9 @@ def check(data, trim=(8.5, 11.0), min_dpi=300, bleed=False):
         add("warn", "resolution", f"{len(every)} image(s) below {min_dpi} DPI on {len(low)} page(s); lowest {dpi:.0f} DPI at "
             f"{w:.1f} x {h:.1f} in, largest {big[1]:.1f} x {big[2]:.1f} in at {big[0]:.0f} DPI", low)
     # Every page with every side that is too close, for whoever repairs the file.
-    sides = lambda pages: [{"page": i, "side": side, "distance": round(space, 3), "needed": limit} for i, v in pages.items() for space, side, limit in v]  # noqa: E731
+    sides = lambda pages: [{"page": i, "side": side, "distance": round(space, 3), "needed": limit, "estimated": guess} for i, v in pages.items() for space, side, limit, guess in v]  # noqa: E731
     if close:
-        space, side, page = min((s, side, i) for i, v in close.items() for s, side, _ in v)
+        space, side, page = min((s, side, i) for i, v in close.items() for s, side, _, _ in v)
         add("warn", "margins", f"{'text' if bleed else 'print'} is too close to an edge on {len(close)} page(s); a {n}-page book needs {gutter(n)} in inside and "
             f"{OUTSIDE_BLEED if bleed else OUTSIDE} in on the other sides; closest {space:.2f} in from the {side} edge on page {page}", close, sides=sides(close))
     if barely:
@@ -924,7 +938,7 @@ def main(argv=None):
         for f in r["findings"]:
             print(f"  {f['level'].upper():5} {f['rule']}: {f['message']}" + (f" (pages {listed(f['pages'])})" if f["pages"] else ""))
             for d in f.get("sides", [])[:SHOWN]:
-                print(f"          page {d['page']}, {d['side']}: {d['distance']:.3f} in, needs {d['needed']}")
+                print(f"          page {d['page']}, {d['side']}: {d['distance']:.3f} in, needs {d['needed']}" + (" (estimated from the usual height and width of letters)" if d["estimated"] else ""))
             if len(f.get("sides", [])) > SHOWN:
                 print(f"          ... and {len(f['sides']) - SHOWN} more; --json lists them all")
     return 0 if r["passed"] else 1

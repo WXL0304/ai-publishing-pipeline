@@ -136,8 +136,8 @@ class Book(unittest.TestCase):
         found = [f for f in k.check(b.make_pdf(["5 5 50 50 re f"] * 32))["findings"] if f["rule"] == "margins"]
         self.assertEqual(found[0]["pages"], list(range(1, 33)))
         self.assertEqual(len(found[0]["sides"]), 64)
-        self.assertEqual(found[0]["sides"][0], {"page": 1, "side": "inside", "distance": .069, "needed": .375})
-        self.assertEqual(found[0]["sides"][2], {"page": 2, "side": "outside", "distance": .069, "needed": .25})
+        self.assertEqual(found[0]["sides"][0], {"page": 1, "side": "inside", "distance": .069, "needed": .375, "estimated": False})
+        self.assertEqual(found[0]["sides"][2], {"page": 2, "side": "outside", "distance": .069, "needed": .25, "estimated": False})
         self.assertEqual(k.listed([1, 2, 3, 5]), "1-3, 5")
         self.assertEqual(k.listed(range(1, 200, 2)).count(","), 99)
 
@@ -210,6 +210,19 @@ class Book(unittest.TestCase):
                                ("0 g 200 300 50 50 re f " + white, []), (white + " 0 g 0 0 612 792 re f", [("note", [1])])):
             self.assertEqual(margins([page] + [""] * 23, FONT, bleed=True), expected, page)
 
+        strips = "0 g 0 742 612 50 re f 0 0 612 50 re f 2 300 90 150 re f " + white  # the third box lies within the space between the others
+        self.assertEqual(margins([strips] + [""] * 23, FONT, bleed=True), [("warn", [1]), ("note", [1])])
+
+    def test_usual_letters_are_used_where_the_font_does_not_tell(self):
+        tall = FONT.replace("/CapHeight 700", "/CapHeight 1112/Ascent 968").replace("FontFile2", "FontFile").replace("/Descent 0", "/Descent -241")
+        letters = tall.replace("LastChar 65", "LastChar 122").replace("1000]", "1000 " + "500 " * 57 + "]")
+        for text, expected in (("36 Tf 250 736.9 Td (AA)", []), ("36 Tf 250 750 Td (AA)", [("warn", [1])]),  # a cap height above the ascent is a mistake
+                               ("20 Tf 250 20 Td (A7)", []), ("20 Tf 250 20 Td (Ag)", [("warn", [1])])):  # only some letters go below the line
+            self.assertEqual(margins([f"BT /F {text} Tj ET"] + [""] * 23, letters), expected, text)
+        data = b.make_pdf(["BT /F 20 Tf 5 300 Td (A) Tj ET 300 5 9 9 re f"] + [""] * 23).replace(b"/Resources<<>>", f"/Resources<<{tall}>>".encode())
+        sides = [f for f in k.check(data)["findings"] if f["rule"] == "margins"][0]["sides"]
+        self.assertEqual([(s["side"], s["estimated"]) for s in sides], [("inside", True), ("bottom", False)])
+
     def test_each_reason_to_look_names_its_pages(self):
         pages = ["BI /W 1 /H 1 /BPC 8 /CS /G ID x EI", "BT /F 20 Tf 300 300 Td (A) Tj ET", "BI /W 1 /H 1 /BPC 8 /CS /G ID x EI"]
         self.assertEqual(margins(pages + [""] * 21), [("note", [2]), ("note", [1, 3])])
@@ -234,7 +247,7 @@ class Book(unittest.TestCase):
             data = b.make_pdf([""] * 24).replace(b"xref", f"99 0 obj\n<</Length {len(cmap)}>>\nstream\n{cmap}\nendstream\nendobj\nxref".encode(), 1)
             pdf = k.Pdf(data)
             pdf.objs[98] = {"Subtype": "Type0", "Encoding": "Identity-H", "DescendantFonts": [{}], "ToUnicode": k.Ref(99)}
-            self.assertEqual(pdf.font(k.Ref(98)).spaces, spaces)
+            self.assertEqual({c for c, letter in pdf.font(k.Ref(98)).meant.items() if letter == " "}, spaces)
 
     def test_code_32_is_not_always_a_space(self):
         # LibreOffice numbers the letters of a font 1, 2, 3: here 3 is the space and 32 is a letter.
@@ -245,7 +258,7 @@ class Book(unittest.TestCase):
             data = data.replace(b"xref", f"99 0 obj\n<</Length {len(cmap)}>>\nstream\n{cmap}\nendstream\nendobj\nxref".encode(), 1)
             self.assertEqual([(f["level"], f["pages"]) for f in k.check(data)["findings"] if f["rule"] == "margins"], expected, text)
         pdf = k.Pdf(b.make_pdf([""] * 24))
-        self.assertEqual(k.space_codes(pdf, {"Subtype": "TrueType", "Encoding": {"Differences": [31, k.Name("space"), k.Name("A")]}}), {31})
+        self.assertEqual({c: v for c, v in k.meanings(pdf, {"Subtype": "TrueType", "Encoding": {"Differences": [31, k.Name("space"), k.Name("A")]}}).items() if c in (31, 32)}, {31: " ", 32: "A"})
 
     def test_what_cannot_be_measured_is_said(self):
         found = margins(["0 300 50 50 re f BI /W 1 /H 1 /BPC 8 /CS /G ID x EI"] + [""] * 23)
