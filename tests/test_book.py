@@ -73,7 +73,7 @@ class Book(unittest.TestCase):
                 ("100 300 m 20 350 20 400 100 450 c S", far),
                 ("6 w 300 19 m 300 20 302 20 500 60 c S", near),         # the thick start of a curve
                 ("6 w 27 300 m 100 300 150 250 200 250 c S", far),       # a curve with a flat end is not longer than it looks
-                ("W n 2 300 50 50 re f", near)):                         # a cut without a path           # its control points alone do not count
+                ("W n 2 300 50 50 re f", near)):                         # a cut without a path
             self.assertEqual(margins([ops] + [""] * 23, FONT + "/ColorSpace<</S[/Separation/Spot/DeviceCMYK 9 0 R]>>"), expected, ops)
 
     def test_pointed_corners_and_square_ends_count(self):
@@ -200,13 +200,14 @@ class Book(unittest.TestCase):
 
     def test_a_slanted_font_without_outlines_gets_some_room(self):
         slanted = FONT.replace("/CapHeight 700", "/CapHeight 700/ItalicAngle -12")
-        for resources, expected in ((FONT, []), (slanted, [("note", [1])])):
-            self.assertEqual(margins(["BT /F 40 Tf 552 300 Td (A) Tj ET"] + [""] * 23, resources), expected)
+        for x, resources, expected in ((549, FONT, []), (549, slanted, [("note", [1])]), (552, FONT, [("note", [1])])):  # the end of an upright f can reach out a little
+            self.assertEqual(margins([f"BT /F 40 Tf {x} 300 Td (A) Tj ET"] + [""] * 23, resources), expected)
         self.assertEqual(margins(["BT /F 40 Tf 562 300 Td (A) Tj ET"] + [""] * 23, slanted), [("warn", [1])])  # too close even when it does not lean
 
     def test_white_text_on_art_is_held_to_the_bleed_margin(self):
         white = "1 g BT /F 20 Tf 5 300 Td (AA) Tj ET"
         for page, expected in (("0 g 0 0 612 792 re f " + white, [("warn", [1]), ("note", [1])]), (white, []),
+                               ("0 g 0 0 612 792 re f 1 G 1 Tr " + white, [("warn", [1]), ("note", [1])]),  # only the line around the letters, in white
                                ("0 g 200 300 50 50 re f " + white, []), (white + " 0 g 0 0 612 792 re f", [("note", [1])])):
             self.assertEqual(margins([page] + [""] * 23, FONT, bleed=True), expected, page)
 
@@ -262,6 +263,9 @@ class Book(unittest.TestCase):
             data = data.replace(b"xref", f"99 0 obj\n<</Length {len(cmap)}>>\nstream\n{cmap}\nendstream\nendobj\nxref".encode(), 1)
             self.assertEqual([(f["level"], f["pages"]) for f in k.check(data)["findings"] if f["rule"] == "margins"], expected, text)
         pdf = k.Pdf(b.make_pdf([""] * 24))
+        pdf.objs[98] = {"Subtype": "Type0", "Encoding": "Identity-H", "DescendantFonts": [{}], "ToUnicode": k.Ref(99)}
+        pdf.objs[99], pdf.streams[99] = {}, b"beginbfchar <0003> <2003> <0004> <3000> <0005> <0041> endbfchar"
+        self.assertEqual([bool(pdf.font(k.Ref(98)).box(c)) for c in (3, 4, 5)], [False, False, True])  # wide spaces have no ink
         self.assertEqual({c: v for c, v in k.meanings(pdf, {"Subtype": "TrueType", "Encoding": {"Differences": [31, k.Name("space"), k.Name("A")]}}).items() if c in (31, 32)}, {31: " ", 32: "A"})
 
     def test_what_cannot_be_measured_is_said(self):

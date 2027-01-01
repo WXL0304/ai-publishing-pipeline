@@ -320,15 +320,23 @@ def codes(token):
                   else plain.get(m[1], m[1]), raw, flags=re.S)
 
 
-def meanings(pdf, f):
-    """{code: the character it stands for}, as far as the font says. Some programs number the letters of a font 1, 2, 3, so 32 can be a letter."""
-    found, encoding, n = {} if f.get("Subtype") == "Type0" else {c: chr(c) for c in range(32, 127)}, pdf.get(f.get("Encoding")), 0
+def changed(pdf, encoding):
+    """{code: name} for the letters a font has under other codes than usual."""
+    found, n = {}, 0
     for v in pdf.get(encoding.get("Differences")) or [] if isinstance(encoding, dict) else []:
         if isinstance(v, str):
-            found[n] = " " if v in ("space", "nbspace", "uni0020", "uni00A0") else v if len(v) == 1 else ""  # other names are not looked up
+            found[n] = v
             n += 1
         else:
             n = pdf.get(v)
+    return found
+
+
+def meanings(pdf, f):
+    """{code: the character it stands for}, as far as the font says. Some programs number the letters of a font 1, 2, 3, so 32 can be a letter."""
+    found = {} if f.get("Subtype") == "Type0" else {c: chr(c) for c in range(32, 127)}
+    for c, name in changed(pdf, pdf.get(f.get("Encoding"))).items():
+        found[c] = " " if name in ("space", "nbspace", "uni0020", "uni00A0") else name if len(name) == 1 else ""  # other names are not looked up
     tounicode = f.get("ToUnicode")
     cmap = pdf.decode(int(tounicode)) if isinstance(tounicode, Ref) else b""
 
@@ -425,14 +433,9 @@ class Font:
         self.two = f.get("Subtype") == "Type0"
         scale = (pdf.get(f.get("FontMatrix")) or [.001])[0]
         self.widths, self.meant, self.boxes, self.outlines, self.guessed = {}, meanings(pdf, f), {}, None, set()
-        self.encoding, self.names, n = pdf.get(f.get("Encoding")), {}, 0
+        self.encoding = pdf.get(f.get("Encoding"))
+        self.names = changed(pdf, self.encoding)
         if isinstance(self.encoding, dict):
-            for v in pdf.get(self.encoding.get("Differences")) or []:
-                if isinstance(v, str):
-                    self.names[n] = v
-                    n += 1
-                else:
-                    n = pdf.get(v)
             self.encoding = pdf.get(self.encoding.get("BaseEncoding"))
         if self.two:
             if pdf.get(f.get("Encoding")) != "Identity-H":
@@ -462,9 +465,9 @@ class Font:
             self.low, self.high = min(y), max(y)
             if self.low == self.high:
                 raise Unmeasured("a font without a height")
-        # Without outlines a letter is as wide as its step, and a slanted one may take some room on both sides.
+        # Without outlines a letter is as wide as its step. Some letters take room on both sides: an f a little, a slanted or written one more.
         slanted = pdf.get(d.get("ItalicAngle", 0)) or re.search("italic|oblique", str(pdf.get(f.get("BaseFont"))), re.I)
-        self.lean = .15 if slanted else 0
+        self.lean = .15 if slanted else .08
         self.numbers = f.get("CIDToGIDMap") if self.two else None
         if isinstance(d.get("FontFile2"), Ref):
             try:
@@ -488,7 +491,7 @@ class Font:
             if found is None:
                 letter = self.meant.get(code)
                 low = max(self.low, -.03) if letter and letter in LEVEL else self.low
-                found = () if letter == " " else (0, low, self.widths.get(code, self.default), self.high)
+                found = () if letter and letter.isspace() else (0, low, self.widths.get(code, self.default), self.high)
                 self.guessed.add(code)
             self.boxes[code] = found
         return self.boxes[code]
@@ -871,8 +874,8 @@ class Canvas:
             if any(room) or tips > 1:
                 wider = points([(x0 - r, y0, x1 + r, y1) for (x0, y0, x1, y1), r in zip(boxes, room)])
                 self.add("room", s.grow(wider, tips) if stroke else wider)
-        elif s.mode in (0, 2, 4, 6) and s.fill_opacity:
-            self.add("white guess" if guessed else "white", letters)
+        elif (outlined := s.mode in (1, 2, 5, 6) and s.stroke_opacity) or s.mode in (0, 2, 4, 6) and s.fill_opacity:
+            self.add("white guess" if guessed else "white", s.grow(letters) if outlined else letters)
         if s.mode >= 4:
             self.letters_cut += letters
 
@@ -922,14 +925,14 @@ def near_edges(pdf, page, content, number, pages, bleed):
         gaps.append(str(e))
     except (PdfError, ValueError, KeyError, TypeError, AttributeError, IndexError, ArithmeticError, RecursionError, zlib.error):
         gaps.append("drawing commands it could not follow")
+    limits = (gutter(pages), *[OUTSIDE_BLEED if bleed else OUTSIDE] * 3)
     for kind, b in canvas.found:  # also what came before a gap
         if not kind.startswith("white"):
             found[kind].append(b)
-        elif bleed:  # without bleed, the art under it is held to the margins too
+        elif bleed and too_close([b], media, limits, number % 2):  # without bleed, the art under it is held to the margins too
             for a in found["art"] + found["cut"]:  # what is under it so far
                 if (x0 := max(a[0], b[0])) < (x1 := min(a[2], b[2])) and (y0 := max(a[1], b[1])) < (y1 := min(a[3], b[3])):
                     found["guess" if kind == "white guess" else "text"].append((x0, y0, x1, y1))
-    limits = (gutter(pages), *[OUTSIDE_BLEED if bleed else OUTSIDE] * 3)
     if too_close(found["cut"], media, limits, number % 2):
         gaps.append("print cut to a shape near an edge")
     if bleed and too_close(found["art"], media, limits, number % 2):
@@ -938,7 +941,7 @@ def near_edges(pdf, page, content, number, pages, bleed):
     near, known = (too_close(boxes, media, limits, number % 2) for boxes in (sure + found["guess"], sure))
     near = [(*n, n not in known) for n in near]  # the nearest print on this side was measured by usual letters
     if {side for _, side, _ in too_close(found["room"], media, limits, number % 2)} - {n[1] for n in near}:
-        gaps.append("slanted or outlined letters that may reach over a margin")
+        gaps.append("letters whose ends or corners may reach over a margin")
     return near, gaps
 
 
