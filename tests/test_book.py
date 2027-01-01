@@ -1,5 +1,6 @@
 import sys
 import struct
+import time
 import unittest
 from pathlib import Path
 
@@ -92,9 +93,20 @@ class Book(unittest.TestCase):
                 ("20 w 1 J 24 300 m h S", near),                         # round dots, closed at once or after a line without a length
                 ("20 w 1 J 24 300 m 24 300 l h S", near),
                 ("20 w 1 J 1 j 38 300 m h 400 300 l S", far),            # drawing goes on after it
+                ("24 300 m h W n 0 0 612 792 re f", far),                # a cut without an inside hides everything
                 ("20 w 24 300 m h S", far),                              # without round or square ends there is no dot
                 ("20 w 1 Tr BT /F 20 Tf 35 300 Td (A) Tj ET", near + [("note", [1])])):  # outlined letters, whose corners can reach further
             self.assertEqual(margins([ops] + [""] * 23, FONT + "/ExtGState<</G<</LJ 0/ML 40>>>>"), expected, ops)
+
+    def test_many_lines_in_one_path_are_measured_in_one_go(self):
+        # A maze can be one path of thousands of lines, and a second path of curves that lie within the first lines or reach out of them.
+        maze = "".join(f"{60 + i % 480} {60 + i // 480 * 4} m {62 + i % 480} {60 + i // 480 * 4} l " for i in range(20000)) + "S "
+        begun = time.perf_counter()
+        self.assertEqual(margins([maze] + [""] * 23), [])
+        self.assertLess(time.perf_counter() - begun, 10)  # about 0.3 s; it was minutes when every line looked at all earlier ones
+        for x, expected in ((100, []), (30, [("warn", [1])])):  # the curve reaches to a quarter of the way between x and 100, less half its width
+            curve = f"6 w 90 290 m 120 290 l 120 460 l 90 460 l h 100 300 m {x} 350 {x} 400 100 450 c S"
+            self.assertEqual(margins([curve.replace("6 w", "46 w")] + [""] * 23), expected, x)
 
     def test_transparent_ink_does_not_count(self):
         near, states = [("warn", [1])], FONT + "/ExtGState<</F<</ca 0>>/S<</CA 0>>/H<</ca .1>>>>"

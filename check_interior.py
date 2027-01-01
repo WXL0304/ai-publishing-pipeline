@@ -636,12 +636,16 @@ def outline(path, m):
 def stroked(path, s):
     """Points of the page that bound the line along a path."""
     out, m, half = [], s.matrix, s.width / 2
+    around = math.inf, -math.inf, math.inf, -math.inf  # left, right, bottom and top of the straight parts so far
     for segments, closed in path:
-        out += [at(m, *p) for p in pointed(segments, closed, half, s.miter if s.join == 0 else 0, s.cap == 2)]
-        around = [f(v) for v in zip(*out) for f in (min, max)] if out else None  # left, right, bottom and top of these points
+        straight = [at(m, *p) for p in pointed(segments, closed, half, s.miter if s.join == 0 else 0, s.cap == 2)]
+        out += straight
+        if straight:
+            xs, ys = zip(*straight)
+            around = min(around[0], *xs), max(around[1], *xs), min(around[2], *ys), max(around[3], *ys)
         for i, seg in enumerate(segments):
             # A curve lies between its four points. If these, with room for the line, are within what is there already, it adds nothing.
-            if len(seg) == 4 and not (around and all(around[0] <= x <= around[1] and around[2] <= y <= around[3] for x, y in s.grow([at(m, *p) for p in seg]))):
+            if len(seg) == 4 and not all(around[0] <= x <= around[1] and around[2] <= y <= around[3] for x, y in s.grow([at(m, *p) for p in seg])):
                 # Both sides of the line, where it turns and at steps between, closer near the ends: a thick line can reach out where its middle does not turn.
                 for t in turns(*(at(m, *p) for p in seg)) + STEPS:
                     (x, y), (dx, dy) = bezier(seg, t)
@@ -788,9 +792,9 @@ class Canvas:
                 self.path[-1][1] |= op in (b"s", b"b", b"b*")  # these close the last shape first
             if ink := points + (stroked(self.path, s) if stroke else []):
                 self.add("art", ink)
-        if self.clipping and points:  # renderers ignore a cut without a path
+        if self.clipping and any(segments for segments, _ in self.path):  # renderers ignore a cut without a path
             s.shaped = s.shaped or not upright(self.path, s.matrix)
-            s.clip = s.cut(points) or NOWHERE
+            s.clip = points and s.cut(points) or NOWHERE
         self.path, self.clipping = [], False
 
     def shade(self, op, args):
@@ -1064,7 +1068,8 @@ def main(argv=None):
         for f in r["findings"]:
             print(f"  {f['level'].upper():5} {f['rule']}: {f['message']}" + (f" (pages {listed(f['pages'])})" if f["pages"] else ""))
             for d in f.get("sides", [])[:SHOWN]:
-                print(f"          page {d['page']}, {d['side']}: {d['distance']:.3f} in, needs {d['needed']}" + (" (estimated)" if d["estimated"] else ""))
+                space = "just under " * (d["distance"] >= d["needed"]) + f"{d['distance']:.3f} in"
+                print(f"          page {d['page']}, {d['side']}: {space}, needs {d['needed']}" + (" (estimated)" if d["estimated"] else ""))
             if len(f.get("sides", [])) > SHOWN:
                 print(f"          ... and {len(f['sides']) - SHOWN} more; --json lists them all")
     return 0 if r["passed"] else 1
