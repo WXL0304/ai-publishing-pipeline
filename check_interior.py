@@ -20,6 +20,7 @@ SPINE_TEXT_MIN = 80  # KDP pages say 79 or 80; the stricter value is used
 GUTTER = ((150, .375), (300, .5), (500, .625), (700, .75), (828, .875))  # up to this many pages: inside margin, in
 CLOSE = .01  # in; this much under a limit is a note and not a warning, because positions are estimates
 OUTSIDE, OUTSIDE_BLEED = .25, .375  # in, from the edge of the page; a bleed page is 0.125 in larger on these sides
+STEPS = [(1 - math.cos(math.pi * k / 16)) / 2 for k in range(1, 16)]  # where the sides of a thick curve are measured
 SHOWN = 20  # page sides printed for one finding; --json has all of them
 WS = b"\x00\t\n\x0c\r "
 DELIM = b"()<>[]{}/%"
@@ -416,7 +417,7 @@ class Font:
         f = pdf.get(ref)
         self.two = f.get("Subtype") == "Type0"
         scale = (pdf.get(f.get("FontMatrix")) or [.001])[0]
-        self.widths, self.spaces, self.boxes, self.outlines = {}, space_codes(pdf, f), {}, None
+        self.widths, self.spaces, self.boxes, self.outlines, self.guessed = {}, space_codes(pdf, f), {}, None, set()
         self.encoding, self.names, n = pdf.get(f.get("Encoding")), {}, 0
         if isinstance(self.encoding, dict):
             for v in pdf.get(self.encoding.get("Differences")) or []:
@@ -452,7 +453,7 @@ class Font:
             self.low, self.high = min(y), max(y)
             if self.low == self.high:
                 raise Unmeasured("a font without a height")
-        # Without outlines a letter is as wide as its step, and a slanted one is given some room on both sides.
+        # Without outlines a letter is as wide as its step, and a slanted one may take some room on both sides.
         slanted = pdf.get(d.get("ItalicAngle", 0)) or re.search("italic|oblique", str(pdf.get(f.get("BaseFont"))), re.I)
         self.lean = .15 if slanted else 0
         self.numbers = f.get("CIDToGIDMap") if self.two else None
@@ -476,7 +477,8 @@ class Font:
                 glyph = self.outlines.simple(code, self.encoding, self.names)
             found = self.outlines.box(glyph) if glyph is not None else None
             if found is None:
-                found = () if code in self.spaces else (-self.lean, self.low, self.widths.get(code, self.default) + self.lean, self.high)
+                found = () if code in self.spaces else (0, self.low, self.widths.get(code, self.default), self.high)
+                self.guessed.add(code)
             self.boxes[code] = found
         return self.boxes[code]
 
@@ -488,9 +490,16 @@ def at(m, x, y):
     return x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]
 
 
-def curve(p0, p1, p2, p3):
-    """Points that bound a Bezier curve: its end and its turning points, not its control points."""
-    out = [p3]
+def bezier(p, t):
+    """The point of a Bezier curve at t, and its direction there."""
+    s = 1 - t
+    return (tuple(s ** 3 * a + 3 * t * s * s * b + 3 * t * t * s * c + t ** 3 * d for a, b, c, d in zip(*p)),
+            tuple(s * s * (b - a) + 2 * t * s * (c - b) + t * t * (d - c) for a, b, c, d in zip(*p)))
+
+
+def turns(p0, p1, p2, p3):
+    """Where a Bezier curve turns back to the left, right, top or bottom. It lies between its ends and these points."""
+    out = []
     for i in (0, 1):
         low, high = min(p0[i], p3[i]), max(p0[i], p3[i])
         if low <= p1[i] <= high and low <= p2[i] <= high:
@@ -499,7 +508,7 @@ def curve(p0, p1, p2, p3):
         root = max(b * b - 4 * a * c, 0) ** .5
         for t in ([(-b + root) / (2 * a), (-b - root) / (2 * a)] if abs(a) > 1e-9 else [-c / b] if b else []):
             if 0 < t < 1:
-                out.append(tuple((1 - t) ** 3 * p0[k] + 3 * t * (1 - t) ** 2 * p1[k] + 3 * t * t * (1 - t) * p2[k] + t ** 3 * p3[k] for k in (0, 1)))
+                out.append(t)
     return out
 
 
@@ -545,7 +554,8 @@ def white(pdf, op, args, space):
 
 def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
     """Yield (kind, box) for everything painted on a page: "text" or "art", and x0, y0, x1, y1 cut to the clipping area.
-    The kind is "cut" if the clipping area is not an upright rectangle, because then only part of the box may be visible."""
+    The kind is "cut" if the clipping area is not an upright rectangle, because then only part of the box may be visible. "white" is
+    white text, which shows only on top of art, and "room" is text with the room that slanted letters may take."""
     res = pdf.get(resources) or {}
     table = {k: pdf.get(res.get(k)) or {} for k in ("XObject", "Font", "ExtGState", "ColorSpace")}
     # Graphics state: line width, join, cap and miter limit; white fill, white stroke, opacity of fills and strokes, color spaces, font, size; the text
@@ -566,7 +576,7 @@ def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
 
     def found(kind, points):
         if b := box(points):
-            kind = "cut" if g["shaped"] else kind
+            kind = "cut" if g["shaped"] and kind != "white" else kind
             a = g["seen"].get(kind, b)
             g["seen"][kind] = min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])
             yield kind, b
@@ -605,14 +615,21 @@ def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
         for sub, _ in path:
             for seg in sub:
                 yield at(g["m"], *seg[0])
-                yield from curve(*(at(g["m"], *p) for p in seg)) if len(seg) == 4 else [at(g["m"], *seg[1])]
+                yield at(g["m"], *seg[-1])
+                if len(seg) == 4:
+                    p = [at(g["m"], *c) for c in seg]
+                    yield from (bezier(p, t)[0] for t in turns(*p))
 
     def stroked():
         for sub, closed in path:
             yield from (at(g["m"], *t) for t in pointed(sub, closed, g["w"] / 2, g["M"] if g["j"] == 0 else 0, g["J"] == 2))
             for i, seg in enumerate(sub):
                 if len(seg) == 4:
-                    yield from grow([at(g["m"], *seg[0]), *curve(*(at(g["m"], *p) for p in seg))])
+                    # Both sides of the line, where it turns and at steps between, closer near the ends: a thick line can reach out where its middle does not turn.
+                    for t in turns(*(at(g["m"], *p) for p in seg)) + STEPS:
+                        (x, y), (dx, dy) = bezier(seg, t)
+                        if d := math.hypot(dx, dy):
+                            yield from (at(g["m"], x - dy / d * pen, y + dx / d * pen) for pen in (-g["w"] / 2, g["w"] / 2))
                 if g["J"] == 2 and len(sub) == 1 and len(set(seg)) == 1:  # a dot: a square end without a line
                     yield from grow([at(g["m"], *seg[0])])
                 if g["j"] == 1 or g["J"] == 1:  # round joins, and round ends of an open line
@@ -719,20 +736,26 @@ def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
                 if not isinstance(part, tuple):
                     tm = mul((1, 0, 0, 1, -part / 1000 * size * wide, 0), tm)
                     continue
-                x, ink = 0, []
+                x, ink, room = 0, [], []
                 for c in font.split(codes(part)):
                     if b := font.box(c):
                         ink += [(x + b[0] * size * wide, b[1] * size + g["Ts"]), (x + b[2] * size * wide, b[3] * size + g["Ts"])]
+                        room.append(font.lean * size * wide if c in font.guessed else 0)
                     x += (font.widths.get(c, font.default) * size + g["Tc"] + (g["Tw"] if c == 32 and not font.two else 0)) * wide
                 fill, stroke = g["Tr"] in (0, 2, 4, 6) and not hidden("f"), g["Tr"] in (1, 2, 5, 6) and not hidden("s")
-                if ink and size:
-                    (x0, y0), (x1, y1), m = map(min, zip(*ink)), map(max, zip(*ink)), mul(tm, g["m"])
+                m = mul(tm, g["m"])
+                for kind in (("text", "room") if any(room) else ("text",)) if ink and size else ():
+                    if kind == "room":
+                        ink = [(p[0] + (room[i // 2] if i % 2 else -room[i // 2]), p[1]) for i, p in enumerate(ink)]
+                    (x0, y0), (x1, y1) = map(min, zip(*ink)), map(max, zip(*ink))
                     if m[0] and m[1]:  # on a slant, the corners of the whole line reach further than its letters
                         points = [at(m, x, y) for a, b in zip(ink[::2], ink[1::2]) for x in (a[0], b[0]) for y in (a[1], b[1])]
                     else:
                         points = [at(m, *c) for c in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))]
                     if fill or stroke:
-                        yield from found("text", grow(points) if stroke else points)
+                        yield from found(kind, grow(points) if stroke else points)
+                    elif kind == "text" and g["Tr"] in (0, 2, 4, 6) and g["ca"]:
+                        yield from found("white", points)
                     if g["Tr"] >= 4:
                         cut += points
                 tm = mul((1, 0, 0, 1, x, 0), tm)
@@ -757,16 +780,24 @@ def too_close(boxes, page, limits, right_hand):
 def near_edges(pdf, page, content, number, pages, bleed):
     """Return ([(space, side, limit)], gaps): each side where print comes closer than KDP allows, in inches from the edge of the page,
     and why a person has to look at the page, if the script cannot tell."""
-    media, crop = ([float(pdf.get(v)) for v in pdf.get(page[k])] if pdf.get(page.get(k)) not in (None, b"null") else None for k in ("MediaBox", "CropBox"))
+    try:
+        media, crop = ([float(pdf.get(v)) for v in pdf.get(page[k])] if pdf.get(page.get(k)) not in (None, b"null") else None for k in ("MediaBox", "CropBox"))
+    except (PdfError, ValueError, TypeError):
+        return [], ["a page with a damaged page box"]
     for special, name in ((pdf.get(page.get("Rotate")) not in (None, b"null", 0, 360, -360), "a rotated page"),
                           (crop and any(abs(a - b) > .1 for a, b in zip(media, crop)), "a page with a crop box"),
                           (pdf.get(page.get("UserUnit")) not in (None, b"null", 1), "a page with its own unit of length")):
         if special:  # a distance would be wrong
             return [], [name]
-    gaps, found = [], {"text": [], "art": [], "cut": []}
+    gaps, found = [], {"text": [], "art": [], "cut": [], "room": []}
     try:
         for kind, b in printed(pdf, content, page.get("Resources"), (1, 0, 0, 1, 0, 0), tuple(media)):
-            found[kind].append(b)
+            if kind != "white":
+                found[kind].append(b)
+            elif bleed:  # without bleed, the art under it is held to the margins too
+                for a in found["art"] + found["cut"]:  # what is under it so far
+                    if (x0 := max(a[0], b[0])) < (x1 := min(a[2], b[2])) and (y0 := max(a[1], b[1])) < (y1 := min(a[3], b[3])):
+                        found["text"].append((x0, y0, x1, y1))
         notes = [pdf.get(a) for a in pdf.get(page.get("Annots")) or []]
         if any(isinstance(a, dict) and "AP" in a and pdf.get(a.get("Subtype")) not in ("Link", "Popup") for a in notes):
             gaps.append("comments or form fields")
@@ -779,7 +810,10 @@ def near_edges(pdf, page, content, number, pages, bleed):
         gaps.append("print cut to a shape near an edge")
     if bleed and too_close(found["art"], media, limits, number % 2):
         gaps.append("art near an edge, which may have letters or numbers drawn in it")
-    return too_close(found["text"] + ([] if bleed else found["art"]), media, limits, number % 2), gaps
+    near = too_close(found["text"] + ([] if bleed else found["art"]), media, limits, number % 2)
+    if {side for _, side, _ in too_close(found["room"], media, limits, number % 2)} - {side for _, side, _ in near}:
+        gaps.append("slanted letters that may lean over a margin")
+    return near, gaps
 
 
 def listed(pages):
@@ -847,7 +881,9 @@ def check(data, trim=(8.5, 11.0), min_dpi=300, bleed=False):
     if barely:
         add("note", "margins", f"{len(barely)} page(s) are less than {CLOSE} in under a margin, about as much as the script can be wrong; check them by eye", barely, sides=sides(barely))
     if unmeasured:
-        add("note", "margins", f"check the margins of {len(unmeasured)} page(s) by eye; the script cannot fully measure: {', '.join(sorted({g for v in unmeasured.values() for g in v}))}", unmeasured)
+        for gap in sorted({g for v in unmeasured.values() for g in v}):
+            where = [i for i, v in unmeasured.items() if gap in v]
+            add("note", "margins", f"check the margins of {len(where)} page(s) by eye; the script cannot fully measure {gap}", where)
     runs, run = [], []
     for i in range(1, n + 2):
         if i in blank:

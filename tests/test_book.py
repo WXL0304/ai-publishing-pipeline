@@ -72,6 +72,7 @@ class Book(unittest.TestCase):
                 ("100 300 m 0 350 0 400 100 450 c S", near),             # a curve that bends 25 pt from the edge
                 ("100 300 m 20 350 20 400 100 450 c S", far),
                 ("6 w 300 19 m 300 20 302 20 500 60 c S", near),         # the thick start of a curve
+                ("6 w 27 300 m 100 300 150 250 200 250 c S", far),       # a curve with a flat end is not longer than it looks
                 ("W n 2 300 50 50 re f", near)):                         # a cut without a path           # its control points alone do not count
             self.assertEqual(margins([ops] + [""] * 23, FONT + "/ColorSpace<</S[/Separation/Spot/DeviceCMYK 9 0 R]>>"), expected, ops)
 
@@ -199,8 +200,19 @@ class Book(unittest.TestCase):
 
     def test_a_slanted_font_without_outlines_gets_some_room(self):
         slanted = FONT.replace("/CapHeight 700", "/CapHeight 700/ItalicAngle -12")
-        for resources, expected in ((FONT, []), (slanted, [("warn", [1])])):
+        for resources, expected in ((FONT, []), (slanted, [("note", [1])])):
             self.assertEqual(margins(["BT /F 40 Tf 552 300 Td (A) Tj ET"] + [""] * 23, resources), expected)
+        self.assertEqual(margins(["BT /F 40 Tf 562 300 Td (A) Tj ET"] + [""] * 23, slanted), [("warn", [1])])  # too close even when it does not lean
+
+    def test_white_text_on_art_is_held_to_the_bleed_margin(self):
+        white = "1 g BT /F 20 Tf 5 300 Td (AA) Tj ET"
+        for page, expected in (("0 g 0 0 612 792 re f " + white, [("warn", [1]), ("note", [1])]), (white, []),
+                               ("0 g 200 300 50 50 re f " + white, []), (white + " 0 g 0 0 612 792 re f", [("note", [1])])):
+            self.assertEqual(margins([page] + [""] * 23, FONT, bleed=True), expected, page)
+
+    def test_each_reason_to_look_names_its_pages(self):
+        pages = ["BI /W 1 /H 1 /BPC 8 /CS /G ID x EI", "BT /F 20 Tf 300 300 Td (A) Tj ET", "BI /W 1 /H 1 /BPC 8 /CS /G ID x EI"]
+        self.assertEqual(margins(pages + [""] * 21), [("note", [2]), ("note", [1, 3])])
 
     def test_a_slanted_line_of_text_is_measured_by_its_letters(self):
         # The lowest corner of the box around the whole line would be the start of the line; both ends stay clear of the edges.
@@ -208,6 +220,8 @@ class Book(unittest.TestCase):
 
     def test_strange_files_do_not_stop_the_check(self):
         self.assertEqual(margins(["1" + "0" * 400 + " 0 0 1.5 0 0 cm 300 300 9 9 re S"] + [""] * 23), [("note", [1])])
+        data = b.make_pdf(["300 300 9 9 re f"] + [""] * 23).replace(b"/Contents 4 0 R", b"/CropBox[0 0 612 79x2]/Contents 4 0 R")
+        self.assertEqual([(f["level"], f["pages"]) for f in k.check(data)["findings"] if f["rule"] == "margins"], [("note", [1])])
         wide = "/Font<</F<</Type/Font/Subtype/Type0/Encoding/Identity-H/DescendantFonts[<</W[0 4000000000 500]>>]>>>>"
         self.assertEqual(margins(["BT /F 20 Tf 300 300 Td <0041> Tj ET"] + [""] * 23, wide), [])
         for turn, expected in (("null", []), ("0", []), ("90", [("note", [1])]), ("/X", [("note", [1])])):
