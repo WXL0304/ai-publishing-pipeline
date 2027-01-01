@@ -638,8 +638,10 @@ def stroked(path, s):
     out, m, half = [], s.matrix, s.width / 2
     for segments, closed in path:
         out += [at(m, *p) for p in pointed(segments, closed, half, s.miter if s.join == 0 else 0, s.cap == 2)]
+        around = [f(v) for v in zip(*out) for f in (min, max)] if out else None  # left, right, bottom and top of these points
         for i, seg in enumerate(segments):
-            if len(seg) == 4:
+            # A curve lies between its four points. If these, with room for the line, are within what is there already, it adds nothing.
+            if len(seg) == 4 and not (around and all(around[0] <= x <= around[1] and around[2] <= y <= around[3] for x, y in s.grow([at(m, *p) for p in seg]))):
                 # Both sides of the line, where it turns and at steps between, closer near the ends: a thick line can reach out where its middle does not turn.
                 for t in turns(*(at(m, *p) for p in seg)) + STEPS:
                     (x, y), (dx, dy) = bezier(seg, t)
