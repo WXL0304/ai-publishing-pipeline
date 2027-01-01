@@ -223,6 +223,10 @@ class Book(unittest.TestCase):
         sides = [f for f in k.check(data)["findings"] if f["rule"] == "margins"][0]["sides"]
         self.assertEqual([(s["side"], s["estimated"]) for s in sides], [("inside", True), ("bottom", False)])
 
+    def test_tips_of_outlined_letters_get_a_note(self):
+        for join, expected in ((0, [("note", [1])]), (1, [])):
+            self.assertEqual(margins([f"4 w {join} j BT 1 Tr /F 20 Tf 300 24 Td (A) Tj ET"] + [""] * 23, FONT), expected)
+
     def test_each_reason_to_look_names_its_pages(self):
         pages = ["BI /W 1 /H 1 /BPC 8 /CS /G ID x EI", "BT /F 20 Tf 300 300 Td (A) Tj ET", "BI /W 1 /H 1 /BPC 8 /CS /G ID x EI"]
         self.assertEqual(margins(pages + [""] * 21), [("note", [2]), ("note", [1, 3])])

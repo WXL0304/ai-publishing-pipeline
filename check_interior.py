@@ -563,7 +563,8 @@ def white(pdf, op, args, space):
 def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
     """Yield (kind, box) for everything painted on a page: "text" or "art", and x0, y0, x1, y1 cut to the clipping area.
     The kind is "cut" if the clipping area is not an upright rectangle, because then only part of the box may be visible. "guess" is text
-    measured by usual letters, "white" is white text, which shows only on top of art, and "room" is text with the room that slanted letters may take."""
+    measured by usual letters, "white" is white text, which shows only on top of art, and "room" is text with
+    the room that slanted letters, and the pointed corners of outlined ones, may take. "white guess" is both."""
     res = pdf.get(resources) or {}
     table = {k: pdf.get(res.get(k)) or {} for k in ("XObject", "Font", "ExtGState", "ColorSpace")}
     # Graphics state: line width, join, cap and miter limit; white fill, white stroke, opacity of fills and strokes, color spaces, font, size; the text
@@ -584,7 +585,7 @@ def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
 
     def found(kind, points):
         if b := box(points):
-            kind = "cut" if g["shaped"] and kind != "white" else kind
+            kind = "cut" if g["shaped"] and not kind.startswith("white") else kind
             a = g["seen"].get(kind, b)
             g["seen"][kind] = min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])
             yield kind, b
@@ -613,9 +614,9 @@ def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
         """True if a fill or a stroke leaves nothing to see: white, or fully transparent."""
         return g[kind] or not g["ca" if kind == "f" else "CA"]
 
-    def grow(points):
-        """The same points, each widened by half the line width on every side."""
-        m, pen = g["m"], g["w"] / 2
+    def grow(points, reach=1):
+        """The same points, each widened by half the line width on every side, or by more for the tips of pointed corners."""
+        m, pen = g["m"], g["w"] / 2 * reach
         dx, dy = pen * math.hypot(m[0], m[2]), pen * math.hypot(m[1], m[3])
         return [(x + i * dx, y + i * dy) for x, y in points for i in (-1, 1)]
 
@@ -755,7 +756,8 @@ def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
                     x += (font.widths.get(c, font.default) * size + g["Tc"] + (g["Tw"] if c == 32 and not font.two else 0)) * wide
                 fill, stroke = g["Tr"] in (0, 2, 4, 6) and not hidden("f"), g["Tr"] in (1, 2, 5, 6) and not hidden("s")
                 m, guessed = mul(tm, g["m"]), not font.guessed.isdisjoint(font.split(codes(part)))
-                for kind in (("text", "room") if any(room) else ("text",)) if ink and size else ():
+                tips = min(g["M"], 6) if stroke and g["j"] == 0 else 1  # sharper corners than this are rare in letters
+                for kind in (("text", "room") if any(room) or tips > 1 else ("text",)) if ink and size else ():
                     if kind == "room":
                         ink = [(p[0] + (room[i // 2] if i % 2 else -room[i // 2]), p[1]) for i, p in enumerate(ink)]
                     (x0, y0), (x1, y1) = map(min, zip(*ink)), map(max, zip(*ink))
@@ -765,9 +767,9 @@ def printed(pdf, content, resources, ctm, clip, state=None, depth=0):
                         points = [at(m, *c) for c in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))]
                     if fill or stroke:
                         kind = "guess" if kind == "text" and guessed else kind
-                        yield from found(kind, grow(points) if stroke else points)
+                        yield from found(kind, grow(points, tips if kind == "room" else 1) if stroke else points)
                     elif kind == "text" and g["Tr"] in (0, 2, 4, 6) and g["ca"]:
-                        yield from found("white", points)
+                        yield from found("white guess" if guessed else "white", points)
                     if g["Tr"] >= 4:
                         cut += points
                 tm = mul((1, 0, 0, 1, x, 0), tm)
@@ -804,12 +806,12 @@ def near_edges(pdf, page, content, number, pages, bleed):
     gaps, found = [], {"text": [], "guess": [], "art": [], "cut": [], "room": []}
     try:
         for kind, b in printed(pdf, content, page.get("Resources"), (1, 0, 0, 1, 0, 0), tuple(media)):
-            if kind != "white":
+            if not kind.startswith("white"):
                 found[kind].append(b)
             elif bleed:  # without bleed, the art under it is held to the margins too
                 for a in found["art"] + found["cut"]:  # what is under it so far
                     if (x0 := max(a[0], b[0])) < (x1 := min(a[2], b[2])) and (y0 := max(a[1], b[1])) < (y1 := min(a[3], b[3])):
-                        found["text"].append((x0, y0, x1, y1))
+                        found["guess" if kind == "white guess" else "text"].append((x0, y0, x1, y1))
         notes = [pdf.get(a) for a in pdf.get(page.get("Annots")) or []]
         if any(isinstance(a, dict) and "AP" in a and pdf.get(a.get("Subtype")) not in ("Link", "Popup") for a in notes):
             gaps.append("comments or form fields")
@@ -826,7 +828,7 @@ def near_edges(pdf, page, content, number, pages, bleed):
     near, known = (too_close(boxes, media, limits, number % 2) for boxes in (sure + found["guess"], sure))
     near = [(*n, n not in known) for n in near]  # the nearest print on this side was measured by usual letters
     if {side for _, side, _ in too_close(found["room"], media, limits, number % 2)} - {n[1] for n in near}:
-        gaps.append("slanted letters that may lean over a margin")
+        gaps.append("slanted or outlined letters that may reach over a margin")
     return near, gaps
 
 
