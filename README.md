@@ -37,7 +37,35 @@ out/book.pdf: 8 puzzles, 146 shapes
 1. `examples/book.json` says how many of each shape a puzzle has.
 2. `build_book.py` places the shapes once. The puzzle, its checklist and its answer page are drawn from that one list.
 3. Puzzles go on right-hand pages with a blank back, so pens do not show through. Answers follow at the end.
-4. `check_interior.py` reads the finished PDF and checks page count, trim size, fonts, image resolution and blank pages. It comes from the [kdp-quality-control skill](https://github.com/WXL0304/ai-skills-hub/tree/main/skills/kdp-quality-control).
+4. `check_interior.py` reads the finished PDF and checks page count, trim size, margins, fonts, image resolution and blank pages. It started as a copy of the [kdp-quality-control skill](https://github.com/WXL0304/ai-skills-hub/tree/main/skills/kdp-quality-control); the margin check is only here so far.
+
+### Margins
+
+KDP wants 0.375 to 0.875 in on the bound side, more as the book gets thicker, and 0.25 in on the other three ([KDP Help](https://kdp.amazon.com/en_US/help/topic/GVBQ3CMEQW3W2VL6), copy saved on 27 October 2026). The checker works out where every shape, picture and line of text lands and names the pages that come closer. This is its answer when every frame in the sample book is moved 0.36 in to the left:
+
+```
+  WARN  margins: print is too close to an edge on 17 page(s); a 26-page book needs 0.375 in inside and 0.25 in on the other sides; closest 0.11 in from the inside edge on page 1 (pages 1, 3, 5, 7, 9, 11, 13, 15, 17, 19-26)
+          page 1, inside: 0.112 in, needs 0.375
+          page 3, inside: 0.126 in, needs 0.375
+          page 5, inside: 0.126 in, needs 0.375
+          ...
+```
+
+It names every page and prints up to 20 sides like that; `--json` has every page and side, with the distance and what is needed. The result is a warning, not a failure, because this is a measurement of the drawing commands and not of the printed page:
+
+| How sure | What | What you see |
+|---|---|---|
+| Measured closely | Shapes, lines, letters of TrueType fonts (by their outlines), pictures as a whole. A slanted shape that is cut by a frame counts as the box around it | A warning with page, side and distance |
+| Estimated | Letters of other fonts, and single letters that the script cannot find in a TrueType font, by their width and usual height, without the accent on a capital. Also text on a slant, by the corners of the box around each letter, which is too strict: by about 0.06 in at 36 points in the samples tried, by up to 0.19 in for single letters there, and it can be more | The same warning, marked as estimated |
+| Too close to call | Anything measured less than 0.01 in under a limit. That is the gap to the limit and not how exact the script is: print can be closer, above all where a distance is estimated. Also letters without outlines, whose ends can reach past their width (an f a little, a slanted or written letter more), and letters drawn with a line around them, that may reach over it, or further over it than was measured | A note |
+| Not measured | Rotated pages, pages with a crop box or their own unit of length (these get no distances at all), comments and form fields, fonts without widths or with unusual encodings, inline images, deeply nested forms, print cut to a shape other than an upright rectangle near an edge | A note that names the page, for a person to look at |
+| Counted although you may not see it | The white or transparent border of a picture, white from an indexed or Lab color space, print covered by something else, print behind a soft mask or on a hidden layer. A book of full-page pictures gets a warning on every page | A warning |
+
+White or fully transparent print is left out. For a book with art that runs off the page, pass the page size with bleed and add `--bleed`, such as `--trim 8.625x11.25 --bleed`. Then text is checked against 0.375 in on the outer sides, and so is white text on top of art. The script cannot tell whether art has letters or numbers in it, as this program draws its own, so it names every page with art near an edge for you to look at. KDP does not say where the 0.375 in is measured from; the script measures from the edge of the larger page.
+
+The checker expects a book that is bound on the left. In a book that reads from right to left, inside and outside are the other way around.
+
+The idea of turning PDF drawing commands into boxes comes from [pdfplumber](https://github.com/jsvine/pdfplumber) and [pdfminer.six](https://github.com/pdfminer/pdfminer.six). No code was copied.
 
 ## Test results
 
@@ -99,6 +127,7 @@ Where points were lost, and how to win them back:
 ## Limits
 
 - The demo draws simple shapes. The private workflow uses AI-generated art and a person approves each page.
+- `build_book.py` always leaves about 0.47 in on the inside. That is enough for up to 150 pages; the print check warns about longer books.
 - It makes the interior only, not a cover, and it does not upload anything.
 - Passing these checks does not guarantee that KDP accepts a book. KDP also asks publishers to declare AI-generated content.
 
