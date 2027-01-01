@@ -94,6 +94,8 @@ class Book(unittest.TestCase):
                 ("20 w 1 J 24 300 m 24 300 l h S", near),
                 ("20 w 1 J 1 j 38 300 m h 400 300 l S", far),            # drawing goes on after it
                 ("24 300 m h W n 0 0 612 792 re f", far),                # a cut without an inside hides everything
+                ("300 300 m W n 0 0 612 792 re f", far),
+                ("20 w 2 J 24 300 m h S", far),                          # only round ends make a dot of it
                 ("20 w 24 300 m h S", far),                              # without round or square ends there is no dot
                 ("20 w 1 Tr BT /F 20 Tf 35 300 Td (A) Tj ET", near + [("note", [1])])):  # outlined letters, whose corners can reach further
             self.assertEqual(margins([ops] + [""] * 23, FONT + "/ExtGState<</G<</LJ 0/ML 40>>>>"), expected, ops)
@@ -101,9 +103,9 @@ class Book(unittest.TestCase):
     def test_many_lines_in_one_path_are_measured_in_one_go(self):
         # A maze can be one path of thousands of lines, and a second path of curves that lie within the first lines or reach out of them.
         maze = "".join(f"{60 + i % 480} {60 + i // 480 * 4} m {62 + i % 480} {60 + i // 480 * 4} l " for i in range(20000)) + "S "
-        begun = time.perf_counter()
+        begun = time.process_time()
         self.assertEqual(margins([maze] + [""] * 23), [])
-        self.assertLess(time.perf_counter() - begun, 10)  # about 0.3 s; it was minutes when every line looked at all earlier ones
+        self.assertLess(time.process_time() - begun, 10)  # about 0.3 s; it was minutes when every line looked at all earlier ones
         for x, expected in ((100, []), (30, [("warn", [1])])):  # the curve reaches to a quarter of the way between x and 100, less half its width
             curve = f"6 w 90 290 m 120 290 l 120 460 l 90 460 l h 100 300 m {x} 350 {x} 400 100 450 c S"
             self.assertEqual(margins([curve.replace("6 w", "46 w")] + [""] * 23), expected, x)
@@ -152,8 +154,8 @@ class Book(unittest.TestCase):
         found = [f for f in k.check(b.make_pdf(["5 5 50 50 re f"] * 32))["findings"] if f["rule"] == "margins"]
         self.assertEqual(found[0]["pages"], list(range(1, 33)))
         self.assertEqual(len(found[0]["sides"]), 64)
-        self.assertEqual(found[0]["sides"][0], {"page": 1, "side": "inside", "distance": .069, "needed": .375, "estimated": False})
-        self.assertEqual(found[0]["sides"][2], {"page": 2, "side": "outside", "distance": .069, "needed": .25, "estimated": False})
+        self.assertEqual(found[0]["sides"][0], {"page": 1, "side": "inside", "distance": .0694, "needed": .375, "estimated": False})
+        self.assertEqual(found[0]["sides"][2], {"page": 2, "side": "outside", "distance": .0694, "needed": .25, "estimated": False})
         self.assertEqual(k.listed([1, 2, 3, 5]), "1-3, 5")
         self.assertEqual(k.listed(range(1, 200, 2)).count(","), 99)
 
@@ -223,18 +225,29 @@ class Book(unittest.TestCase):
         self.assertEqual(margins(["BT /F 40 Tf 562 300 Td (A) Tj ET"] + [""] * 23, slanted), [("warn", [1]), ("note", [1])])  # too close even when it does not lean, and then closer than measured
 
     def test_white_text_on_art_is_held_to_the_bleed_margin(self):
+        near = [("warn", [1]), ("note", [1]), ("note", [1])]  # the text, its letters that may reach further, and the art
         white = "1 g BT /F 20 Tf 5 300 Td (AA) Tj ET"
-        for page, expected in (("0 g 0 0 612 792 re f " + white, [("warn", [1]), ("note", [1])]), (white, []),
-                               ("0 g 0 0 612 792 re f 1 G 1 Tr " + white, [("warn", [1]), ("note", [1])]),  # only the line around the letters, in white
+        for page, expected in (("0 g 0 0 612 792 re f " + white, near), (white, []),
+                               ("0 g 0 0 612 792 re f 1 G 1 Tr " + white, near),  # only the line around the letters, in white
                                ("0 g 200 300 50 50 re f " + white, []), (white + " 0 g 0 0 612 792 re f", [("note", [1])])):
             self.assertEqual(margins([page] + [""] * 23, FONT, bleed=True), expected, page)
 
         # A thick line under the text, within what an earlier shape covered: all of its width counts.
         line = "0 g 0 742 612 50 re f 0 0 612 50 re f 2 M 10 w 25 300 m 25 320 l S 1 g BT /F 4 Tf 20.5 305 Td (A) Tj ET"
-        self.assertEqual(margins([line] + [""] * 23, FONT, bleed=True), [("warn", [1]), ("note", [1])])
+        self.assertEqual(margins([line] + [""] * 23, FONT, bleed=True), near)
 
         strips = "0 g 0 742 612 50 re f 0 0 612 50 re f 2 300 90 150 re f " + white  # the third box lies within the space between the others
-        self.assertEqual(margins([strips] + [""] * 23, FONT, bleed=True), [("warn", [1]), ("note", [1])])
+        self.assertEqual(margins([strips] + [""] * 23, FONT, bleed=True), near)
+
+    def test_white_text_gets_the_same_warnings_as_black_text(self):
+        art, slanted = "0 g 0 0 612 792 re f ", FONT.replace("/CapHeight 700", "/CapHeight 700/ItalicAngle -12")
+        for x in (20, 26.9, 29, 40):  # too close, just under 27, only the end of the letter may be too close, and clear of the edge
+            for black, white in (("0 g 0 Tr", "1 g 0 Tr"), ("0 G 4 w 1 Tr", "1 G 4 w 1 Tr")):
+                text = [art + f"{color} BT /F 20 Tf {x + 2 * ('1 Tr' in color)} 300 Td (A) Tj ET" for color in (black, white)]
+                found = [[(f["level"], f["message"], f.get("sides")) for f in k.check(b.make_pdf([page] + [""] * 23).replace(
+                    b"/Resources<<>>", f"/Resources<<{slanted}>>".encode()), bleed=True)["findings"] if f["rule"] == "margins"] for page in text]
+                self.assertEqual(found[0], found[1], (x, white))
+                self.assertEqual(any("reach further" in message for _, message, _ in found[1]), x < 40, (x, white))
 
     def test_usual_letters_are_used_where_the_font_does_not_tell(self):
         tall = FONT.replace("/CapHeight 700", "/CapHeight 1112/Ascent 968").replace("FontFile2", "FontFile").replace("/Descent 0", "/Descent -241")

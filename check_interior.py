@@ -636,21 +636,32 @@ def outline(path, m):
 def stroked(path, s):
     """Points of the page that bound the line along a path."""
     out, m, half = [], s.matrix, s.width / 2
-    around = math.inf, -math.inf, math.inf, -math.inf  # left, right, bottom and top of the straight parts so far
-    for segments, closed in path:
-        straight = [at(m, *p) for p in pointed(segments, closed, half, s.miter if s.join == 0 else 0, s.cap == 2)]
-        out += straight
-        if straight:
-            xs, ys = zip(*straight)
+    around = math.inf, -math.inf, math.inf, -math.inf  # left, right, bottom and top of the points so far
+
+    def add(points):
+        nonlocal around
+        if points:
+            xs, ys = zip(*points)
             around = min(around[0], *xs), max(around[1], *xs), min(around[2], *ys), max(around[3], *ys)
+            out.extend(points)
+
+    def covered(points):
+        """True if nothing between these points, with room for the line, can reach out of the points so far."""
+        return all(around[0] <= x <= around[1] and around[2] <= y <= around[3] for x, y in s.grow(points))
+
+    for segments, closed in path:
+        add([at(m, *p) for p in pointed(segments, closed, half, s.miter if s.join == 0 else 0, s.cap == 2)])
         for i, seg in enumerate(segments):
-            # A curve lies between its four points. If these, with room for the line, are within what is there already, it adds nothing.
-            if len(seg) == 4 and not all(around[0] <= x <= around[1] and around[2] <= y <= around[3] for x, y in s.grow([at(m, *p) for p in seg])):
+            p = [at(m, *c) for c in seg]
+            # A curve lies between its four points, and more closely between its ends and the points where it turns.
+            if len(seg) == 4 and not covered(p) and not covered([p[0], p[-1], *(bezier(p, t)[0] for t in turns(*p))]):
                 # Both sides of the line, where it turns and at steps between, closer near the ends: a thick line can reach out where its middle does not turn.
-                for t in turns(*(at(m, *p) for p in seg)) + STEPS:
+                sides = []
+                for t in turns(*p) + STEPS:
                     (x, y), (dx, dy) = bezier(seg, t)
                     if d := math.hypot(dx, dy):
-                        out += [at(m, x - dy / d * pen, y + dx / d * pen) for pen in (-half, half)]
+                        sides += [at(m, x - dy / d * pen, y + dx / d * pen) for pen in (-half, half)]
+                add(sides)
             if s.cap and len(segments) == 1 and len(set(seg)) == 1:  # a dot: round or square ends without a line
                 out += s.grow([at(m, *seg[0])])
             if s.join == 1 or s.cap == 1:  # round joins, and round ends of an open line
@@ -676,7 +687,7 @@ class Canvas:
     text   letters measured by their outlines        guess  letters measured by the usual height and width, or on a slant by their corners
     art    shapes, lines and pictures                room   text with the room that slanted letters and pointed corners may take
     cut    print cut to a shape that is not an upright rectangle, so only part of its box may be visible
-    white, white guess   white text, which shows only on top of art
+    white text, white guess, white room   the same for white letters, which show only on top of art
     """
     SETTINGS = {b"w": "width", b"j": "join", b"J": "cap", b"M": "miter", b"Tc": "letter_gap", b"Tw": "word_gap", b"Tz": "stretch",
                 b"TL": "leading", b"Ts": "rise", b"Tr": "mode"}
@@ -756,9 +767,10 @@ class Canvas:
 
     def close(self, op, args):
         if self.path:
-            if not self.path[-1][0]:  # closed at once: a line without a length, which round or square ends turn into a dot
-                self.path[-1][0].append([self.now, self.now])
-            self.path[-1][1], self.now = True, self.path[-1][0][0][0]
+            segments = self.path[-1][0]
+            if not segments and self.state.cap == 1:  # closed at once: round ends make a dot of it, square ends do not
+                segments.append([self.now, self.now])
+            self.path[-1][1], self.now = True, segments[0][0] if segments else self.now
 
     def rectangle(self, op, args):
         x, y, w, h = args[-4:]
@@ -792,7 +804,7 @@ class Canvas:
                 self.path[-1][1] |= op in (b"s", b"b", b"b*")  # these close the last shape first
             if ink := points + (stroked(self.path, s) if stroke else []):
                 self.add("art", ink)
-        if self.clipping and any(segments for segments, _ in self.path):  # renderers ignore a cut without a path
+        if self.clipping and self.path:  # a cut without an inside hides everything; without any path it does nothing
             s.shaped = s.shaped or not upright(self.path, s.matrix)
             s.clip = points and s.cut(points) or NOWHERE
         self.path, self.clipping = [], False
@@ -882,14 +894,15 @@ class Canvas:
         letters = points(boxes)
         # On a slant the corners of a box reach further than the letter in it.
         guessed = guessed or not (m[1] == m[2] == 0 or m[0] == m[3] == 0)
+        white = "" if fill or stroke else "white "
+        if white:
+            fill, stroke = s.mode in (0, 2, 4, 6) and s.fill_opacity, s.mode in (1, 2, 5, 6) and s.stroke_opacity
         if fill or stroke:
-            self.add("guess" if guessed else "text", s.grow(letters) if stroke else letters)
+            self.add(white + ("guess" if guessed else "text"), s.grow(letters) if stroke else letters)
             tips = min(s.miter, 6) if stroke and s.join == 0 else 1  # sharper corners than this are rare in letters
             if any(room) or tips > 1:
                 wider = points([(x0 - r, y0, x1 + r, y1) for (x0, y0, x1, y1), r in zip(boxes, room)])
-                self.add("room", s.grow(wider, tips) if stroke else wider)
-        elif (outlined := s.mode in (1, 2, 5, 6) and s.stroke_opacity) or s.mode in (0, 2, 4, 6) and s.fill_opacity:
-            self.add("white guess" if guessed else "white", s.grow(letters) if outlined else letters)
+                self.add(white + "room", s.grow(wider, tips) if stroke else wider)
         if s.mode >= 4:
             self.letters_cut += letters
 
@@ -946,7 +959,7 @@ def near_edges(pdf, page, content, number, pages, bleed):
         elif bleed and too_close([b], media, limits, number % 2):  # without bleed, the art under it is held to the margins too
             for a in found["art"] + found["cut"]:  # what is under it so far
                 if (x0 := max(a[0], b[0])) < (x1 := min(a[2], b[2])) and (y0 := max(a[1], b[1])) < (y1 := min(a[3], b[3])):
-                    found["guess" if kind == "white guess" else "text"].append((x0, y0, x1, y1))
+                    found[kind.removeprefix("white ")].append((x0, y0, x1, y1))
     if too_close(found["cut"], media, limits, number % 2):
         gaps.append("print cut to a shape near an edge")
     if bleed and too_close(found["art"], media, limits, number % 2):
@@ -1017,13 +1030,13 @@ def check(data, trim=(8.5, 11.0), min_dpi=300, bleed=False):
         add("warn", "resolution", f"{len(every)} image(s) below {min_dpi} DPI on {len(low)} page(s); lowest {dpi:.0f} DPI at "
             f"{w:.1f} x {h:.1f} in, largest {big[1]:.1f} x {big[2]:.1f} in at {big[0]:.0f} DPI", low)
     # Every page with every side that is too close, for whoever repairs the file.
-    sides = lambda pages: [{"page": i, "side": side, "distance": round(space, 3), "needed": limit, "estimated": guess} for i, v in pages.items() for space, side, limit, guess in v]  # noqa: E731
+    sides = lambda pages: [{"page": i, "side": side, "distance": math.floor(space * 1e4 + .001) / 1e4, "needed": limit, "estimated": guess} for i, v in pages.items() for space, side, limit, guess in v]  # noqa: E731
     if close:
         space, side, page = min((s, side, i) for i, v in close.items() for s, side, _, _ in v)
         add("warn", "margins", f"{'text' if bleed else 'print'} is too close to an edge on {len(close)} page(s); a {n}-page book needs {gutter(n)} in inside and "
             f"{OUTSIDE_BLEED if bleed else OUTSIDE} in on the other sides; closest {space:.2f} in from the {side} edge on page {page}", close, sides=sides(close))
     if barely:
-        add("note", "margins", f"{len(barely)} page(s) are less than {CLOSE} in under a margin, about as much as the script can be wrong; check them by eye", barely, sides=sides(barely))
+        add("note", "margins", f"{len(barely)} page(s) are less than {CLOSE} in under a margin as measured; check them by eye. Print can be closer than that, above all where a distance is estimated", barely, sides=sides(barely))
     if unmeasured:
         for gap in sorted({g for v in unmeasured.values() for g in v}):
             where = [i for i, v in unmeasured.items() if gap in v]
@@ -1068,7 +1081,7 @@ def main(argv=None):
         for f in r["findings"]:
             print(f"  {f['level'].upper():5} {f['rule']}: {f['message']}" + (f" (pages {listed(f['pages'])})" if f["pages"] else ""))
             for d in f.get("sides", [])[:SHOWN]:
-                space = "just under " * (d["distance"] >= d["needed"]) + f"{d['distance']:.3f} in"
+                space = "just under " * (round(d["distance"], 3) >= d["needed"]) + f"{d['distance']:.3f} in"
                 print(f"          page {d['page']}, {d['side']}: {space}, needs {d['needed']}" + (" (estimated)" if d["estimated"] else ""))
             if len(f.get("sides", [])) > SHOWN:
                 print(f"          ... and {len(f['sides']) - SHOWN} more; --json lists them all")
